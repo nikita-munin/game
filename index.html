@@ -8,388 +8,522 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Игра">
-<meta name="theme-color" content="#030308">
+<meta name="theme-color" content="#9a9a9a">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="icon-192.png">
 <style>
-  :root { --bg: #030308; --fg: rgba(225, 230, 255, .55); }
+  :root { --bg: #8c8c8c; --fg: rgba(30, 30, 30, .55); }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
-    margin: 0; height: 100%; overflow: hidden;
-    background: var(--bg);
-    position: fixed; inset: 0;
-    overscroll-behavior: none;
+    margin: 0; height: 100%; overflow: hidden; background: var(--bg);
+    position: fixed; inset: 0; overscroll-behavior: none;
     user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
   }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
   .note {
-    position: fixed; left: 0; right: 0;
-    text-align: center;
-    color: var(--fg);
+    position: fixed; left: 0; right: 0; text-align: center; pointer-events: none;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-    font-size: 13px; letter-spacing: .18em; text-transform: lowercase;
-    pointer-events: none;
-    opacity: 0; transition: opacity 2.5s ease;
+    font-size: 13px; letter-spacing: .16em; color: var(--fg);
+    opacity: 0; transition: opacity 3s ease;
+    bottom: calc(env(safe-area-inset-bottom) + 30px);
   }
   .note.show { opacity: 1; }
-  #day { bottom: calc(env(safe-area-inset-bottom) + 28px); }
-  #hint { top: calc(env(safe-area-inset-top) + 28px); letter-spacing: .12em; }
+  .note.night { color: rgba(220, 220, 220, .5); }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div class="note" id="hint">коснитесь · потяните · наклоните</div>
-<div class="note" id="day"></div>
-
-<script id="vs" type="x-shader/x-vertex">
-attribute vec2 aPos;
-void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
-</script>
-
-<script id="fs" type="x-shader/x-fragment">
-precision highp float;
-uniform vec2 uRes;
-uniform float uTime;
-uniform vec3 uBalls[32];
-uniform int uCount;
-uniform vec3 uCore;
-uniform vec3 uEdge;
-uniform vec3 uGlow;
-uniform vec2 uTilt;
-uniform float uFlash;
-
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float noise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
-}
-float fbm(vec2 p) {
-  float s = 0.0, a = 0.5;
-  for (int i = 0; i < 4; i++) { s += a * noise(p); p *= 2.03; a *= 0.5; }
-  return s;
-}
-
-void main() {
-  float m = min(uRes.x, uRes.y);
-  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / m;
-  float t = uTime;
-
-  // пустота: тёмный фон, слабая туманность, звёзды
-  vec3 col = vec3(0.010, 0.010, 0.022);
-  float neb = fbm(uv * 1.4 + vec2(t * 0.008, -t * 0.005) + uTilt * 0.04);
-  col += uGlow * 0.07 * smoothstep(0.35, 0.95, neb);
-  vec2 sp = uv * 55.0 + uTilt * 1.2;
-  vec2 id = floor(sp);
-  vec2 fp = fract(sp) - 0.5;
-  float h = hash(id);
-  if (h > 0.986) {
-    float tw = 0.55 + 0.45 * sin(t * (0.8 + h * 3.0) + h * 40.0);
-    col += vec3(0.75, 0.8, 1.0) * smoothstep(0.13, 0.0, length(fp)) * tw * (h - 0.986) * 55.0;
-  }
-
-  // поле сгустка (метасферы), поверхность слегка колышется
-  vec2 w = vec2(fbm(uv * 3.0 + t * 0.15), fbm(uv * 3.0 - t * 0.12 + 7.0)) - 0.5;
-  vec2 p = uv + w * 0.05;
-  float f = 0.0;
-  float fs = 0.0;                          // сглаженное поле для глубины (без «узелков»)
-  vec2 g = vec2(0.0);
-  for (int i = 0; i < 32; i++) {
-    if (i >= uCount) break;
-    vec3 b = uBalls[i];
-    vec2 d = p - b.xy;
-    float dd = dot(d, d) + 1e-5;
-    float q = b.z * b.z / dd;
-    f += q;
-    fs += b.z * b.z / (dd + b.z * b.z * 4.0);
-    g += -2.0 * q / dd * d;
-  }
-
-  float gl = max(length(g), 1e-3);
-  float sd = (f - 1.0) / gl;              // ~ расстояние до поверхности
-  sd += smoothstep(1.3, 2.0, f);          // у центров капель оценка врёт — там точно «глубоко внутри»
-  float aa = 1.6 / m;
-  float inside = smoothstep(-aa, aa, sd);
-
-  // ореол вокруг
-  col += uGlow * 0.55 * pow(clamp(f, 0.0, 1.0), 2.6) * (1.0 + uFlash);
-
-  // вещество внутри
-  vec3 n = normalize(vec3(-g * 0.018, 1.0));
-  n = normalize(mix(vec3(0.0, 0.0, 1.0), n, smoothstep(0.06, 0.0, sd))); // объём только у края
-  float depth = smoothstep(0.25, 1.9, fs);
-  float swirl = fbm(p * 5.0 + vec2(t * 0.25, -t * 0.18) + fbm(p * 3.0 - t * 0.08) * 2.2);
-  vec3 base = mix(uEdge, uCore, smoothstep(0.0, 1.0, depth * 0.85 + swirl * 0.55));
-  float fres = pow(1.0 - n.z, 2.0);
-  vec3 irid = 0.5 + 0.5 * cos(6.2831 * (fres * 1.1 + swirl * 0.6 + t * 0.04 + vec3(0.0, 0.33, 0.67)));
-  base = mix(base, irid * mix(uCore, vec3(1.0), 0.35), 0.22 * fres + 0.08);
-  vec3 L = normalize(vec3(-0.4 + uTilt.x * 0.3, 0.6 + uTilt.y * 0.3, 0.8));
-  float spec = pow(max(dot(reflect(-L, n), vec3(0.0, 0.0, 1.0)), 0.0), 28.0);
-  base += spec * 0.55 + fres * uEdge * 0.55;
-  base *= 1.0 + uFlash * 0.6;
-
-  col = mix(col, base, inside);
-  col += uEdge * 0.32 * exp(-abs(sd) * 85.0) * (1.0 + uFlash);
-
-  col *= 1.0 - 0.30 * dot(uv * 0.85, uv * 0.85);
-  col = 1.0 - exp(-col * 1.35);
-  gl_FragColor = vec4(col, 1.0);
-}
-</script>
-
+<div class="note" id="note">там кто-то есть</div>
 <script>
 (() => {
-  const MAX = 32;
-  const canvas = document.getElementById('c');
-  const gl = canvas.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' });
-  if (!gl) { document.body.innerHTML = '<p style="color:#aaa;font:15px sans-serif;padding:40px">WebGL недоступен</p>'; return; }
-
-  // ---------- шейдеры ----------
-  function shader(type, src) {
-    const s = gl.createShader(type);
-    gl.shaderSource(s, src); gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-    return s;
-  }
-  const prog = gl.createProgram();
-  gl.attachShader(prog, shader(gl.VERTEX_SHADER, document.getElementById('vs').textContent));
-  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
-  gl.linkProgram(prog);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
-  gl.useProgram(prog);
-  const buf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const aPos = gl.getAttribLocation(prog, 'aPos');
-  gl.enableVertexAttribArray(aPos);
-  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-  const U = {};
-  ['uRes', 'uTime', 'uBalls', 'uCount', 'uCore', 'uEdge', 'uGlow', 'uTilt', 'uFlash']
-    .forEach(n => U[n] = gl.getUniformLocation(prog, n));
-
-  // ---------- размер ----------
-  let W = 1, H = 1, M = 1;          // мир: короткая сторона экрана = 1, центр в 0
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  let W = 0, H = 0, DPR = 1;
   function resize() {
-    const scale = Math.min(window.devicePixelRatio || 1, 2) * 0.75;
-    const w = Math.round(innerWidth * scale), h = Math.round(innerHeight * scale);
-    canvas.width = w; canvas.height = h;
-    gl.viewport(0, 0, w, h);
-    M = Math.min(innerWidth, innerHeight);
-    W = innerWidth / M; H = innerHeight / M;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    layout();
   }
-  addEventListener('resize', resize);
-  resize();
 
-  // ---------- память: дни, когда вы приходили ----------
-  const KEY = 'sgustok.v1';
-  const today = (() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
-  let mem = { days: [] };
-  try { mem = JSON.parse(localStorage.getItem(KEY)) || mem; } catch (e) {}
-  const firstEver = mem.days.length === 0;
-  const newDay = !mem.days.includes(today);
-  if (newDay) mem.days.push(today);
-  try { localStorage.setItem(KEY, JSON.stringify(mem)); } catch (e) {}
-  const dayCount = mem.days.length;
+  // ---------- память ----------
+  const KEY = 'oasis.v1';
+  let mem = { seen: [], visits: 0 };
+  try { mem = Object.assign(mem, JSON.parse(localStorage.getItem(KEY)) || {}); } catch (e) {}
+  mem.visits++;
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(mem)); } catch (e) {} };
+  save();
 
-  // ---------- вещество ----------
-  const N = Math.min(10 + (dayCount - 1), 30);
-  const Rtotal = Math.min(0.21 + 0.004 * (dayCount - 1), 0.32);
-  let seed = 7;
-  for (const ch of mem.days[0] || today) seed = (seed * 31 + ch.charCodeAt(0)) % 2147483647;
+  // ---------- вспомогательное ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const ease = k => k * k * (3 - 2 * k);
+  const RED = [205, 34, 40];
+  const red = (a = 1, m = 1) => `rgba(${RED[0] * m | 0},${RED[1] * m | 0},${RED[2] * m | 0},${a})`;
+  let LIGHT = 1;                     // освещённость сцены 0..1
+  const gray = (v, a = 1) => { const x = clamp(v * LIGHT, 0, 255) | 0; return `rgba(${x},${x},${x},${a})`; };
+  let seed = 11;
   const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 
-  const balls = [];
-  for (let i = 0; i < N; i++) {
-    const r = (Rtotal / Math.sqrt(N)) * 1.25 * (0.75 + rnd() * 0.5);
-    const a = rnd() * Math.PI * 2, d = Math.sqrt(rnd()) * Rtotal * 0.6;
-    balls.push({ x: Math.cos(a) * d, y: Math.sin(a) * d, vx: 0, vy: 0, r, ph: rnd() * 100, grab: null });
+  // ---------- солнце по реальному времени ----------
+  function sunState() {
+    const d = new Date();
+    const h = d.getHours() + d.getMinutes() / 60;
+    const doy = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 864e5);
+    const dayLen = 12 + 5.3 * Math.cos(2 * Math.PI * (doy - 172) / 365);   // ~ средние широты
+    const noon = 12.5, rise = noon - dayLen / 2, set = noon + dayLen / 2;
+    const k = (h - rise) / (set - rise);                                   // 0..1 днём
+    const el = Math.sin(Math.PI * k);                                       // высота солнца
+    const day = clamp((el + 0.12) / 0.35, 0, 1);                            // плавные сумерки
+    return { k, el, day };
   }
-  if (firstEver) {
-    // рождение: вещество собирается из рассеянной пыли
-    balls.forEach(b => { const a = Math.random() * 6.283, d = 0.5 + Math.random() * 0.6; b.x = Math.cos(a) * d; b.y = Math.sin(a) * d; });
-  } else if (newDay) {
-    // новый день: прилетает свежая капля
-    const b = balls[balls.length - 1], a = Math.random() * 6.283;
-    b.x = Math.cos(a) * (W + H) * 0.6; b.y = Math.sin(a) * (W + H) * 0.6;
-    b.vx = -Math.cos(a) * 1.1; b.vy = -Math.sin(a) * 1.1;
+  let SUN = sunState();
+  setInterval(() => SUN = sunState(), 30000);
+
+  // ---------- сцена ----------
+  let P, figHome, figAlt, palms, dunes, stars, grass;
+  function layout() {
+    const m = Math.min(W, H);
+    seed = 11;
+    P = { x: W * 0.5, y: H * 0.6, rx: Math.min(W * 0.22, m * 0.26), ry: 0 };
+    P.ry = P.rx * 0.2;
+    figHome = { x: P.x - P.rx * 1.02, y: P.y + P.ry * 0.25 };
+    figAlt = { x: P.x + P.rx * 1.05, y: P.y + P.ry * 0.45 };
+    if (!fig.x) { fig.x = figHome.x; fig.y = figHome.y; }
+    else { const src = fig.alt ? figAlt : figHome; fig.x = src.x; fig.y = src.y; }
+    fig.h = m * 0.075;
+    palms = [
+      { x: P.x - P.rx * 0.45, y: P.y - P.ry * 0.95, h: H * 0.115, lean: -0.16, ph: 0 },
+      { x: P.x - P.rx * 0.05, y: P.y - P.ry * 1.25, h: H * 0.085, lean: 0.08, ph: 1.7 },
+      { x: P.x + P.rx * 0.62, y: P.y - P.ry * 0.85, h: H * 0.1, lean: 0.22, ph: 3.1 },
+    ];
+    dunes = [
+      { base: 0.43, amp: 0.012, f: [2.1, 5.3, 11], ph: [0.3, 1.1, 2.0], top: 215, bot: 196, depth: 0.15 },
+      { base: 0.50, amp: 0.022, f: [1.6, 3.9, 9], ph: [2.2, 0.4, 1.3], top: 200, bot: 170, depth: 0.35 },
+      { base: 0.73, amp: 0.035, f: [1.2, 3.1, 7], ph: [1.4, 2.6, 0.2], top: 182, bot: 140, depth: 0.7 },
+      { base: 0.88, amp: 0.04, f: [0.9, 2.4, 6], ph: [0.8, 1.9, 2.9], top: 160, bot: 105, depth: 1.0 },
+    ];
+    stars = Array.from({ length: 140 }, () => ({ x: rnd(), y: rnd() * 0.42, r: 0.4 + rnd() * 1.1, ph: rnd() * 6 }));
+    grass = Array.from({ length: 26 }, () => {
+      const a = rnd() * Math.PI * 2, r = 1.02 + rnd() * 0.25;
+      return { x: P.x + Math.cos(a) * P.rx * r, y: P.y + Math.sin(a) * P.ry * r * 1.4, h: 4 + rnd() * 8, ph: rnd() * 6 };
+    });
+  }
+  const fig = { x: 0, y: 0, h: 20, alt: false, alpha: 1 };
+
+  function duneY(d, x, off) {
+    const u = (x + off) / W;
+    return H * (d.base + d.amp * (0.6 * Math.sin(u * d.f[0] * Math.PI + d.ph[0]) + 0.3 * Math.sin(u * d.f[1] * Math.PI + d.ph[1]) + 0.1 * Math.sin(u * d.f[2] * Math.PI + d.ph[2])));
   }
 
-  // ---------- палитра по времени суток ----------
-  const KEYS = [ // час, ядро, край, ореол
-    [0,  [0.95, 0.20, 0.35], [0.45, 0.06, 0.55], [0.45, 0.05, 0.25]],
-    [5,  [0.75, 0.45, 0.95], [0.25, 0.15, 0.75], [0.25, 0.12, 0.55]],
-    [8,  [0.65, 0.88, 1.00], [0.18, 0.42, 1.00], [0.18, 0.32, 0.85]],
-    [13, [0.85, 1.00, 0.95], [0.08, 0.75, 0.80], [0.08, 0.45, 0.55]],
-    [18, [1.00, 0.78, 0.38], [1.00, 0.32, 0.38], [0.80, 0.25, 0.28]],
-    [21, [1.00, 0.40, 0.45], [0.60, 0.10, 0.50], [0.55, 0.08, 0.35]],
-    [24, [0.95, 0.20, 0.35], [0.45, 0.06, 0.55], [0.45, 0.05, 0.25]],
-  ];
-  function palette() {
-    const d = new Date(), h = d.getHours() + d.getMinutes() / 60;
-    let i = 0; while (KEYS[i + 1][0] <= h) i++;
-    const a = KEYS[i], b = KEYS[i + 1], k = (h - a[0]) / (b[0] - a[0]);
-    const s = k * k * (3 - 2 * k);
-    return [1, 2, 3].map(j => a[j].map((v, c) => v + (b[j][c] - v) * s));
-  }
-  let pal = palette();
-  setInterval(() => pal = palette(), 30000);
+  // ---------- зерно плёнки ----------
+  const grain = document.createElement('canvas');
+  grain.width = grain.height = 192;
+  (() => {
+    const g = grain.getContext('2d'), im = g.createImageData(192, 192);
+    for (let i = 0; i < im.data.length; i += 4) {
+      const v = Math.random() * 255;
+      im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 26;
+    }
+    g.putImageData(im, 0, 0);
+  })();
+  let grainPat = null;
 
-  // ---------- наклон телефона ----------
-  // считаем наклон относительно «привычного» положения, которое медленно подстраивается:
-  // как бы вы ни держали телефон, в покое сгусток возвращается в центр, а движение его раскачивает
-  let tilt = { x: 0, y: 0 }, tiltTarget = { x: 0, y: 0 }, motionAsked = false, neutral = null;
+  // ---------- песчинки на ветру ----------
+  const sand = Array.from({ length: 70 }, () => ({ x: Math.random(), y: 0.42 + Math.random() * 0.58, v: 0.02 + Math.random() * 0.05, l: 2 + Math.random() * 6 }));
+
+  // ---------- наклон ----------
+  let tilt = { x: 0, y: 0 }, tiltT = { x: 0, y: 0 }, neutral = null, motionAsked = false;
   function onOrient(e) {
     if (e.gamma == null || e.beta == null) return;
-    const cl = v => Math.max(-1, Math.min(1, v));
     if (!neutral) neutral = { b: e.beta, g: e.gamma };
-    neutral.b += (e.beta - neutral.b) * 0.01;
-    neutral.g += (e.gamma - neutral.g) * 0.01;
-    tiltTarget.x = cl((e.gamma - neutral.g) / 25);
-    tiltTarget.y = cl(-(e.beta - neutral.b) / 25);
+    neutral.b += (e.beta - neutral.b) * 0.01; neutral.g += (e.gamma - neutral.g) * 0.01;
+    tiltT.x = clamp((e.gamma - neutral.g) / 25, -1, 1);
+    tiltT.y = clamp((e.beta - neutral.b) / 25, -1, 1);
   }
   function askMotion() {
     if (motionAsked) return; motionAsked = true;
     const D = window.DeviceOrientationEvent;
-    if (D && typeof D.requestPermission === 'function') {
-      D.requestPermission().then(s => { if (s === 'granted') addEventListener('deviceorientation', onOrient); }).catch(() => {});
-    } else if (D) addEventListener('deviceorientation', onOrient);
+    if (D && typeof D.requestPermission === 'function') D.requestPermission().then(s => { if (s === 'granted') addEventListener('deviceorientation', onOrient); }).catch(() => {});
+    else if (D) addEventListener('deviceorientation', onOrient);
+  }
+
+  // ---------- рисование ----------
+  function drawSky(t, dark) {
+    const L = LIGHT;
+    const top = lerp(28, 168, SUN.day), hor = lerp(52, 236, SUN.day);
+    const g = ctx.createLinearGradient(0, 0, 0, H * 0.45);
+    const c1 = clamp(top * (1 - dark), 0, 255) | 0, c2 = clamp(hor * (1 - dark * 0.9), 0, 255) | 0;
+    g.addColorStop(0, `rgb(${c1},${c1},${c1})`);
+    g.addColorStop(1, `rgb(${c2},${c2},${c2})`);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H * 0.5);
+
+    // звёзды: ночью и во время «ночи»
+    const sa = clamp(1 - SUN.day * 1.4, 0, 1) * 0.9 + dark * 0.9;
+    if (sa > 0.02) {
+      stars.forEach(s => {
+        const a = sa * (0.5 + 0.5 * Math.sin(t * 1.3 + s.ph));
+        ctx.fillStyle = `rgba(235,235,235,${clamp(a, 0, 1)})`;
+        ctx.beginPath(); ctx.arc(s.x * W + tilt.x * 2, s.y * H, s.r, 0, 7); ctx.fill();
+      });
+    }
+    // солнце или луна
+    const px = tilt.x * 4;
+    if (SUN.el > -0.05) {
+      const sx = lerp(W * 0.1, W * 0.9, clamp(SUN.k, 0, 1)) + px;
+      const sy = H * (0.42 - 0.3 * Math.max(SUN.el, 0));
+      const r = Math.min(W, H) * 0.05;
+      const glow = ctx.createRadialGradient(sx, sy, r * 0.5, sx, sy, r * 5);
+      glow.addColorStop(0, `rgba(255,255,255,${0.35 * (1 - dark)})`); glow.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = glow; ctx.fillRect(0, 0, W, H * 0.5);
+      ctx.fillStyle = `rgba(250,250,250,${1 - dark * 0.8})`;
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, 7); ctx.fill();
+    } else {
+      const mx = W * 0.75 + px, my = H * 0.13, r = Math.min(W, H) * 0.035;
+      ctx.fillStyle = 'rgba(225,225,225,.92)';
+      ctx.beginPath(); ctx.arc(mx, my, r, 0, 7); ctx.fill();
+      ctx.fillStyle = `rgb(${c1 + 4},${c1 + 4},${c1 + 4})`;
+      ctx.beginPath(); ctx.arc(mx + r * 0.45, my - r * 0.2, r * 0.92, 0, 7); ctx.fill();
+    }
+  }
+
+  function drawDune(d) {
+    const off = tilt.x * 26 * d.depth;
+    ctx.beginPath(); ctx.moveTo(-10, H);
+    for (let x = -10; x <= W + 10; x += 6) ctx.lineTo(x, duneY(d, x, off));
+    ctx.lineTo(W + 10, H); ctx.closePath();
+    const yTop = H * (d.base - d.amp);
+    const g = ctx.createLinearGradient(0, yTop, 0, Math.min(H, yTop + H * 0.3));
+    g.addColorStop(0, gray(d.top)); g.addColorStop(1, gray(d.bot));
+    ctx.fillStyle = g; ctx.fill();
+    // светлый гребень
+    ctx.beginPath();
+    for (let x = -10; x <= W + 10; x += 6) { const y = duneY(d, x, off); x < -5 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+    ctx.strokeStyle = gray(d.top + 30, 0.6); ctx.lineWidth = 1.2; ctx.stroke();
+  }
+
+  function drawPalm(p, t, wind, scale = 1, ox = 0, oy = 0, alpha = 1) {
+    const h = p.h * scale, x = p.x * (scale === 1 ? 1 : 0) + ox, y = p.y * (scale === 1 ? 1 : 0) + oy;
+    const bx = scale === 1 ? p.x + tilt.x * 26 * 0.4 : x, by = scale === 1 ? p.y : y;
+    const sway = Math.sin(t * 1.1 + p.ph) * 0.03 * wind;
+    const tx = bx + (p.lean + sway) * h, ty = by - h;
+    const cx = bx + p.lean * h * 0.15, cy = by - h * 0.55;
+    ctx.strokeStyle = gray(52, alpha); ctx.lineCap = 'round';
+    const N = 12;
+    for (let i = 0; i < N; i++) {
+      const a = i / N, b = (i + 1) / N;
+      const qx = (s) => (1 - s) * (1 - s) * bx + 2 * (1 - s) * s * cx + s * s * tx;
+      const qy = (s) => (1 - s) * (1 - s) * by + 2 * (1 - s) * s * cy + s * s * ty;
+      ctx.lineWidth = lerp(h * 0.065, h * 0.035, a);
+      ctx.beginPath(); ctx.moveTo(qx(a), qy(a)); ctx.lineTo(qx(b), qy(b)); ctx.stroke();
+    }
+    ctx.fillStyle = gray(40, alpha);
+    const angs = [-2.9, -2.45, -2.0, -1.5, -1.05, -0.6, -0.2];
+    angs.forEach((a0, i) => {
+      const a = a0 + Math.sin(t * 1.6 + p.ph + i) * 0.05 * wind + sway * 2;
+      const L = h * (0.42 + (i % 2) * 0.08);
+      const ex = tx + Math.cos(a) * L, ey = ty + Math.sin(a) * L * 0.55 + L * 0.38;
+      const mx = tx + Math.cos(a) * L * 0.55, my = ty + Math.sin(a) * L * 0.55 - L * 0.12;
+      const w = h * 0.05;
+      const nx = -Math.sin(a) * w, ny = Math.cos(a) * w;
+      ctx.beginPath(); ctx.moveTo(tx, ty);
+      ctx.quadraticCurveTo(mx + nx, my + ny, ex, ey);
+      ctx.quadraticCurveTo(mx - nx, my - ny, tx, ty);
+      ctx.fill();
+    });
+  }
+
+  function drawFigure(x, y, h, alpha, armUp = 0, t = 0, mul = 1) {
+    if (alpha <= 0.01) return;
+    const br = Math.sin(t * 1.6) * h * 0.008;
+    ctx.fillStyle = red(alpha, mul);
+    ctx.beginPath();
+    ctx.moveTo(x - h * 0.15, y - h * 0.7 + br);
+    ctx.quadraticCurveTo(x - h * 0.2, y - h * 0.3, x - h * 0.24, y);
+    ctx.lineTo(x + h * 0.24, y);
+    ctx.quadraticCurveTo(x + h * 0.2, y - h * 0.3, x + h * 0.15, y - h * 0.7 + br);
+    ctx.quadraticCurveTo(x, y - h * 0.78 + br, x - h * 0.15, y - h * 0.7 + br);
+    ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y - h * 0.86 + br, h * 0.12, 0, 7); ctx.fill();
+    if (armUp > 0) {
+      ctx.strokeStyle = red(alpha, mul); ctx.lineWidth = h * 0.07; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(x + h * 0.13, y - h * 0.62);
+      ctx.lineTo(x + h * (0.13 + 0.12 * armUp), y - h * (0.62 + 0.38 * armUp)); ctx.stroke();
+    }
+  }
+
+  function drawOasis(t, wind, poolRed, ripple, figAlpha, armUp, fireGlow) {
+    const ox = tilt.x * 26 * 0.4;
+    ctx.save(); ctx.translate(ox, 0);
+    // влажный песок вокруг
+    ctx.fillStyle = gray(150, 0.5);
+    ctx.beginPath(); ctx.ellipse(P.x, P.y + P.ry * 0.1, P.rx * 1.25, P.ry * 1.6, 0, 0, 7); ctx.fill();
+    ctx.restore();
+
+    palms.forEach(p => drawPalm(p, t, wind));
+
+    ctx.save(); ctx.translate(ox, 0);
+    // вода: отражает небо
+    ctx.save();
+    ctx.beginPath(); ctx.ellipse(P.x, P.y, P.rx, P.ry, 0, 0, 7); ctx.clip();
+    const sk = lerp(60, 215, SUN.day);
+    const g = ctx.createLinearGradient(0, P.y - P.ry, 0, P.y + P.ry);
+    g.addColorStop(0, gray(sk * 0.75 / Math.max(LIGHT, 0.01) * LIGHT)); g.addColorStop(1, gray(sk * 0.5 / Math.max(LIGHT, 0.01) * LIGHT));
+    ctx.fillStyle = g; ctx.fillRect(P.x - P.rx, P.y - P.ry, P.rx * 2, P.ry * 2);
+    if (poolRed > 0) { ctx.fillStyle = red(poolRed * 0.55, 0.85); ctx.fillRect(P.x - P.rx, P.y - P.ry, P.rx * 2, P.ry * 2); }
+    // отражения пальм
+    ctx.globalAlpha = 0.25;
+    palms.forEach(p => {
+      ctx.save(); ctx.translate(0, p.y * 2); ctx.scale(1, -1);
+      ctx.translate(-ox, 0);
+      drawPalm(p, t, wind, 1);
+      ctx.restore();
+    });
+    ctx.globalAlpha = 1;
+    // отражение красного
+    if (figAlpha > 0.01) {
+      ctx.save(); ctx.translate(fig.x, fig.y); ctx.scale(1, -0.9);
+      const wob = Math.sin(t * 3) * 0.6 + ripple * Math.sin(t * 14) * 3;
+      drawFigure(wob, 0, fig.h, 0.45 * figAlpha, armUp, t, 0.8);
+      ctx.restore();
+    }
+    // блики на воде
+    ctx.strokeStyle = gray(240, 0.35); ctx.lineWidth = 1;
+    for (let i = 0; i < 5; i++) {
+      const yy = P.y - P.ry * 0.6 + i * P.ry * 0.3, xx = P.x + Math.sin(t * 0.6 + i * 1.7) * P.rx * 0.3;
+      ctx.beginPath(); ctx.moveTo(xx - P.rx * 0.12, yy); ctx.lineTo(xx + P.rx * 0.12, yy); ctx.stroke();
+    }
+    ctx.restore();
+    // кромка воды
+    ctx.strokeStyle = gray(70, 0.5); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.ellipse(P.x, P.y, P.rx, P.ry, 0, 0, 7); ctx.stroke();
+    // трава
+    ctx.strokeStyle = gray(60, 0.9); ctx.lineWidth = 1.2;
+    grass.forEach(q => {
+      const s = Math.sin(t * 1.8 + q.ph) * 1.5 * wind;
+      ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(q.x + s - 2, q.y - q.h);
+      ctx.moveTo(q.x, q.y); ctx.lineTo(q.x + s + 2, q.y - q.h * 0.8); ctx.stroke();
+    });
+    // огонь (свет от него)
+    if (fireGlow > 0) {
+      const fx = fig.x + fig.h * 0.55, fy = fig.y;
+      const r = fig.h * (2.6 + Math.sin(t * 9) * 0.25 + Math.sin(t * 23) * 0.1);
+      const gg = ctx.createRadialGradient(fx, fy - fig.h * 0.2, 1, fx, fy - fig.h * 0.2, r * 2.2);
+      gg.addColorStop(0, red(0.55 * fireGlow)); gg.addColorStop(1, red(0));
+      ctx.fillStyle = gg; ctx.fillRect(fx - r * 2.2, fy - r * 2.2, r * 4.4, r * 4.4);
+    }
+    // тень и фигура
+    ctx.fillStyle = gray(60, 0.3 * figAlpha);
+    ctx.beginPath(); ctx.ellipse(fig.x + fig.h * 0.25, fig.y + 1, fig.h * 0.35, fig.h * 0.06, 0, 0, 7); ctx.fill();
+    drawFigure(fig.x, fig.y, fig.h, figAlpha, armUp, t);
+    ctx.restore();
+  }
+
+  // ---------- события ----------
+  const EVENTS = ['ripple', 'storm', 'rain', 'mirage', 'night', 'bird'];
+  let ev = null;
+  const parts = [];
+  function pickEvent() {
+    let pool = EVENTS.filter(e => !mem.seen.includes(e));
+    if (!pool.length) { mem.seen = []; pool = EVENTS.filter(e => e !== mem.last); }
+    const e = pool[Math.floor(Math.random() * pool.length)];
+    mem.seen.push(e); mem.last = e; save();
+    return e;
+  }
+  const DUR = { ripple: 4.5, storm: 6, rain: 7, mirage: 7, night: 9, bird: 7.5 };
+  function startEvent(now) {
+    const type = pickEvent();
+    ev = { type, t0: now, dur: DUR[type], swapped: false };
+    parts.length = 0;
+    if (type === 'rain') for (let i = 0; i < 220; i++) parts.push({ x: Math.random() * W * 1.3 - W * 0.15, y: -10 - Math.random() * H * 0.6, v: 140 + Math.random() * 160, s: 2 + Math.random() * 3.5, ph: Math.random() * 6, land: H * (0.45 + Math.random() * 0.55) });
+    if (type === 'storm') for (let i = 0; i < 500; i++) parts.push({ x: -Math.random() * W, y: Math.random() * H, v: 500 + Math.random() * 700, l: 6 + Math.random() * 26 });
   }
 
   // ---------- касания ----------
-  const pointers = new Map();
-  let flash = 0;
-  const toWorld = (e) => ({ x: (e.clientX - innerWidth / 2) / M, y: -(e.clientY - innerHeight / 2) / M });
-
-  canvas.addEventListener('pointerdown', (e) => {
+  let hintTimer = null;
+  const note = document.getElementById('note');
+  function hitFigure(x, y) {
+    const ox = tilt.x * 26 * 0.4;
+    const cx = fig.x + ox, cy = fig.y - fig.h * 0.5;
+    return Math.hypot(x - cx, y - cy) < Math.max(34, fig.h * 1.2);
+  }
+  const puffs = [];
+  cv.addEventListener('pointerdown', (e) => {
     e.preventDefault();
-    canvas.setPointerCapture(e.pointerId);
-    hideHint();
-    const p = toWorld(e);
-    // палец берёт только ближайший кусок вещества — остальное тянется за ним и может оторваться
-    const grabbed = [];
-    const near = balls.map((b, i) => ({ i, d: Math.hypot(b.x - p.x, b.y - p.y) }))
-      .filter(o => balls[o.i].grab === null && o.d < 0.16)
-      .sort((a, b) => a.d - b.d).slice(0, 2);
-    near.forEach(o => {
-      const b = balls[o.i];
-      b.grab = e.pointerId;
-      grabbed.push({ i: o.i, ox: (b.x - p.x) * 0.3, oy: (b.y - p.y) * 0.3 });
-    });
-    pointers.set(e.pointerId, { p, start: p, t0: performance.now(), grabbed, moved: 0 });
-  });
-  canvas.addEventListener('pointermove', (e) => {
-    const s = pointers.get(e.pointerId); if (!s) return;
-    const p = toWorld(e);
-    s.moved = Math.max(s.moved, Math.hypot(p.x - s.start.x, p.y - s.start.y));
-    s.p = p;
-  });
-  function release(e) {
-    const s = pointers.get(e.pointerId); if (!s) return;
-    pointers.delete(e.pointerId);
-    s.grabbed.forEach(g => balls[g.i].grab = null);
-    if (s.moved < 0.02 && performance.now() - s.t0 < 300) {
-      // короткое касание: волна от точки и вспышка
-      balls.forEach(b => {
-        const dx = b.x - s.p.x, dy = b.y - s.p.y, d = Math.hypot(dx, dy) + 1e-4;
-        const k = 0.9 * Math.exp(-d / 0.16);
-        b.vx += dx / d * k; b.vy += dy / d * k;
-      });
-      flash = 1;
-    }
     askMotion();
-  }
-  canvas.addEventListener('pointerup', release);
-  canvas.addEventListener('pointercancel', release);
-
-  // ---------- физика ----------
-  function step(dt, t) {
-    tilt.x += (tiltTarget.x - tilt.x) * 0.08;
-    tilt.y += (tiltTarget.y - tilt.y) * 0.08;
-    const gx = tilt.x * 1.3, gy = tilt.y * 1.3;
-    const ax = new Float32Array(N), ay = new Float32Array(N);
-
-    for (let i = 0; i < N; i++) {
-      const b = balls[i];
-      // тяга к центру пустоты + гравитация наклона + дыхание
-      ax[i] += -b.x * 4 + gx * 3 + Math.sin(t * 0.7 + b.ph) * 0.15;
-      ay[i] += -b.y * 4 + gy * 3 + Math.cos(t * 0.6 + b.ph * 1.3) * 0.15;
+    const now = performance.now() / 1000;
+    if (!ev && fig.alpha > 0.9 && hitFigure(e.clientX, e.clientY)) {
+      note.classList.remove('show'); clearTimeout(hintTimer);
+      startEvent(now);
+    } else {
+      for (let i = 0; i < 14; i++) puffs.push({ x: e.clientX, y: e.clientY, vx: (Math.random() - 0.3) * 60, vy: -Math.random() * 40, life: 1 });
     }
-    // сцепление: капли притягиваются, но не слипаются в точку
-    for (let i = 0; i < N; i++) for (let j = i + 1; j < N; j++) {
-      const a = balls[i], b = balls[j];
-      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) + 1e-5;
-      const rest = (a.r + b.r) * 0.75;
-      if (d < rest * 2.2) {
-        const f = (d < rest ? 14 : 5) * (d - rest);
-        const fx = dx / d * f, fy = dy / d * f;
-        ax[i] += fx; ay[i] += fy; ax[j] -= fx; ay[j] -= fy;
-      }
-    }
-    // пальцы
-    pointers.forEach(s => s.grabbed.forEach(g => {
-      const b = balls[g.i];
-      ax[g.i] += (s.p.x + g.ox - b.x) * 70 - b.vx * 9;
-      ay[g.i] += (s.p.y + g.oy - b.y) * 70 - b.vy * 9;
-    }));
-    const damp = Math.exp(-2.6 * dt);
-    const bx = W / 2, by = H / 2;
-    for (let i = 0; i < N; i++) {
-      const b = balls[i];
-      b.vx = (b.vx + ax[i] * dt) * damp;
-      b.vy = (b.vy + ay[i] * dt) * damp;
-      b.x += b.vx * dt; b.y += b.vy * dt;
-      const lx = bx - b.r, ly = by - b.r;
-      if (Math.abs(b.x) < lx + 0.5 && Math.abs(b.y) < ly + 0.5) { // стенки (не мешают прилёту издалека)
-        if (b.x > lx && b.vx > 0) { b.x = lx; b.vx *= -0.35; }
-        if (b.x < -lx && b.vx < 0) { b.x = -lx; b.vx *= -0.35; }
-        if (b.y > ly && b.vy > 0) { b.y = ly; b.vy *= -0.35; }
-        if (b.y < -ly && b.vy < 0) { b.y = -ly; b.vy *= -0.35; }
-      }
-    }
-  }
-
-  // ---------- подписи ----------
-  const hint = document.getElementById('hint'), dayEl = document.getElementById('day');
-  let hintShown = false;
-  function hideHint() { hint.classList.remove('show'); }
-  dayEl.textContent = dayCount === 1 ? 'день первый' : 'день ' + dayCount;
-  setTimeout(() => dayEl.classList.add('show'), 1200);
-  setTimeout(() => dayEl.classList.remove('show'), 6000);
-  if (dayCount <= 3) { setTimeout(() => { hint.classList.add('show'); hintShown = true; }, 2500); setTimeout(hideHint, 9000); }
-
-  // ---------- цикл ----------
-  const arr = new Float32Array(MAX * 3);
-  let last = performance.now(), T = 0, running = true;
-  document.addEventListener('visibilitychange', () => {
-    running = !document.hidden;
-    if (running) { last = performance.now(); pal = palette(); requestAnimationFrame(frame); }
   });
-  function frame(now) {
+
+  // ---------- кадр ----------
+  let T0 = performance.now() / 1000, running = true;
+  document.addEventListener('visibilitychange', () => { running = !document.hidden; if (running) { SUN = sunState(); requestAnimationFrame(frame); } });
+  let lastNow = T0;
+
+  function frame() {
     if (!running) return;
-    const dt = Math.min((now - last) / 1000, 0.05); last = now; T += dt;
-    const sub = 3;
-    for (let k = 0; k < sub; k++) step(dt / sub, T);
-    flash *= Math.exp(-3 * dt);
-    for (let i = 0; i < N; i++) { arr[i * 3] = balls[i].x; arr[i * 3 + 1] = balls[i].y; arr[i * 3 + 2] = balls[i].r; }
-    gl.uniform2f(U.uRes, canvas.width, canvas.height);
-    gl.uniform1f(U.uTime, T);
-    gl.uniform3fv(U.uBalls, arr);
-    gl.uniform1i(U.uCount, N);
-    gl.uniform3fv(U.uCore, pal[0]);
-    gl.uniform3fv(U.uEdge, pal[1]);
-    gl.uniform3fv(U.uGlow, pal[2]);
-    gl.uniform2f(U.uTilt, tilt.x, tilt.y);
-    gl.uniform1f(U.uFlash, flash);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const now = performance.now() / 1000, dt = Math.min(now - lastNow, 0.05); lastNow = now;
+    const t = now - T0;
+    tilt.x += (tiltT.x - tilt.x) * 0.06; tilt.y += (tiltT.y - tilt.y) * 0.06;
+
+    // параметры события
+    let dark = 0, wind = 1, poolRed = 0, ripple = 0, armUp = 0, fireGlow = 0, storm = 0, mirage = 0;
+    fig.alpha = 1;
+    let k = 0, e = ev;
+    if (e) {
+      k = (now - e.t0) / e.dur;
+      if (k >= 1) { ev = null; e = null; }
+    }
+    if (e) {
+      const bell = Math.sin(Math.PI * clamp(k, 0, 1));
+      if (e.type === 'ripple') { ripple = bell; poolRed = bell * 0.6; armUp = 0; }
+      if (e.type === 'storm') {
+        storm = clamp(Math.sin(Math.PI * k) * 1.4, 0, 1); wind = 1 + storm * 6;
+        if (k > 0.5 && !e.swapped) { e.swapped = true; fig.alt = !fig.alt; const s = fig.alt ? figAlt : figHome; fig.x = s.x; fig.y = s.y; }
+      }
+      if (e.type === 'rain') { armUp = clamp(k * 5, 0, 1) * clamp((1 - k) * 5, 0, 1); dark = 0.25 * bell; poolRed = clamp((k - 0.2) * 2, 0, 1) * clamp((1 - k) * 3, 0, 1); }
+      if (e.type === 'mirage') mirage = bell;
+      if (e.type === 'night') { dark = clamp(Math.sin(Math.PI * k) * 1.5, 0, 0.88); fireGlow = clamp((k - 0.15) * 4, 0, 1) * clamp((0.92 - k) * 6, 0, 1); }
+      if (e.type === 'bird') fig.alpha = clamp(1 - k * 8, 0, 1) + clamp((k - 0.86) * 8, 0, 1);
+    }
+    LIGHT = lerp(0.3, 1, SUN.day) * (1 - dark);
+
+    // небо и дюны
+    drawSky(t, dark);
+    drawDune(dunes[0]);
+    // мираж на горизонте
+    if (mirage > 0.01) {
+      for (let i = 0; i < 6; i++) {
+        const mx = W * (0.08 + i * 0.17) + Math.sin(t * 2 + i) * 3, my = H * 0.435;
+        const a = mirage * (0.35 + 0.25 * Math.sin(t * 5 + i * 2));
+        ctx.save(); ctx.globalAlpha = clamp(a, 0, 1);
+        ctx.translate(mx, my); ctx.scale(0.22, 0.22 * (1 + Math.sin(t * 7 + i) * 0.08));
+        ctx.fillStyle = gray(120); ctx.beginPath(); ctx.ellipse(0, 0, P.rx, P.ry, 0, 0, 7); ctx.fill();
+        palms.forEach(p => drawPalm({ ...p, x: p.x - P.x, y: p.y - P.y }, t, 1, 1, 0, 0));
+        drawFigure(-P.rx * 1.02, P.ry * 0.25, fig.h, 1, 0, t);
+        ctx.restore();
+        ctx.save(); ctx.globalAlpha = clamp(a * 0.4, 0, 1);       // перевёрнутое отражение миража
+        ctx.translate(mx, my + 6); ctx.scale(0.22, -0.16);
+        palms.forEach(p => drawPalm({ ...p, x: p.x - P.x, y: p.y - P.y }, t, 1, 1, 0, 0));
+        ctx.restore();
+      }
+    }
+    drawDune(dunes[1]);
+    drawOasis(t, wind, poolRed, ripple, fig.alpha, armUp, fireGlow);
+
+    // круги от красного
+    if (ripple > 0) {
+      const kk = clamp(k, 0, 1);
+      for (let i = 0; i < 5; i++) {
+        const s = kk * 1.4 - i * 0.12; if (s <= 0) continue;
+        const R = s * Math.max(W, H) * 0.9;
+        ctx.strokeStyle = red(clamp(0.7 * (1 - s), 0, 1)); ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.ellipse(fig.x + tilt.x * 10, fig.y, R, R * 0.22, 0, 0, 7); ctx.stroke();
+      }
+    }
+    drawDune(dunes[2]);
+    drawDune(dunes[3]);
+
+    // песок по ветру
+    ctx.strokeStyle = gray(235, 0.35); ctx.lineWidth = 1;
+    sand.forEach(s => {
+      s.x += s.v * dt * wind; if (s.x > 1.05) { s.x = -0.05; s.y = 0.42 + Math.random() * 0.58; }
+      ctx.beginPath(); ctx.moveTo(s.x * W, s.y * H); ctx.lineTo(s.x * W - s.l * wind, s.y * H + Math.sin(t + s.y * 40)); ctx.stroke();
+    });
+
+    // огонь: искры
+    if (fireGlow > 0) {
+      const fx = fig.x + fig.h * 0.55 + tilt.x * 10, fy = fig.y;
+      for (let i = 0; i < 3; i++) {
+        const fl = fig.h * (0.35 + 0.15 * Math.sin(t * 13 + i * 2));
+        ctx.fillStyle = red(fireGlow * (0.9 - i * 0.2), 1 + i * 0.12);
+        ctx.beginPath(); ctx.moveTo(fx - fig.h * 0.12 + i * 3, fy);
+        ctx.quadraticCurveTo(fx + Math.sin(t * 11 + i) * 3, fy - fl * 1.4, fx + fig.h * 0.12 - i * 2, fy);
+        ctx.fill();
+      }
+      if (Math.random() < 0.5 * fireGlow) parts.push({ spark: true, x: fx, y: fy - 4, vx: (Math.random() - 0.5) * 12, vy: -30 - Math.random() * 40, life: 1 });
+    }
+
+    // красный дождь
+    if (e && e.type === 'rain') {
+      parts.forEach(p => {
+        if (p.spark) return;
+        if (p.y < p.land) { p.y += p.v * dt; p.x += (20 + Math.sin(t * 2 + p.ph) * 25) * dt; }
+        const fade = clamp((1 - k) * 4, 0, 1);
+        ctx.fillStyle = red(0.85 * fade);
+        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(t * 2 + p.ph);
+        ctx.beginPath(); ctx.ellipse(0, 0, p.s, p.s * 0.45, 0, 0, 7); ctx.fill(); ctx.restore();
+      });
+    }
+    // искры
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const p = parts[i]; if (!p.spark) continue;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt * 0.8;
+      if (p.life <= 0) { parts.splice(i, 1); continue; }
+      ctx.fillStyle = red(p.life); ctx.fillRect(p.x, p.y, 1.6, 1.6);
+    }
+
+    // буря
+    if (storm > 0.01) {
+      ctx.fillStyle = gray(200, 0.9 * storm); ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = gray(120, 0.5 * storm); ctx.lineWidth = 1;
+      parts.forEach(p => {
+        if (p.spark) return;
+        p.x += p.v * dt; if (p.x > W + 40) p.x = -40;
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.l, p.y + 2); ctx.stroke();
+      });
+    }
+
+    // птица
+    if (e && e.type === 'bird') {
+      const kk = clamp((k - 0.08) / 0.8, 0, 1);
+      const sx = fig.x + tilt.x * 10, sy = fig.y - fig.h * 0.5;
+      const ang = kk * Math.PI * 2;
+      const bx = sx + Math.sin(ang) * W * 0.32 + Math.sin(ang * 2) * W * 0.08;
+      const by = sy - Math.sin(ang * 0.5) * H * 0.42;
+      const flap = Math.sin(t * 14) * 0.6;
+      const s = fig.h * (0.7 + Math.sin(ang * 0.5) * 0.5);
+      if (k > 0.06 && k < 0.9) {
+        ctx.strokeStyle = red(1); ctx.lineWidth = Math.max(1.5, s * 0.12); ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(bx - s, by - s * flap); ctx.quadraticCurveTo(bx - s * 0.4, by - s * 0.2, bx, by);
+        ctx.quadraticCurveTo(bx + s * 0.4, by - s * 0.2, bx + s, by - s * flap);
+        ctx.stroke();
+      }
+    }
+
+    // облачка песка от касаний
+    for (let i = puffs.length - 1; i >= 0; i--) {
+      const p = puffs[i]; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 50 * dt; p.life -= dt * 1.2;
+      if (p.life <= 0) { puffs.splice(i, 1); continue; }
+      ctx.fillStyle = gray(230, p.life * 0.6); ctx.fillRect(p.x, p.y, 2, 2);
+    }
+
+    // зерно и виньетка
+    if (!grainPat) grainPat = ctx.createPattern(grain, 'repeat');
+    ctx.save(); ctx.translate(Math.random() * 192, Math.random() * 192);
+    ctx.fillStyle = grainPat; ctx.fillRect(-192, -192, W + 384, H + 384); ctx.restore();
+    const vg = ctx.createRadialGradient(W / 2, H * 0.55, Math.min(W, H) * 0.3, W / 2, H * 0.55, Math.max(W, H) * 0.8);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.35)');
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+    note.classList.toggle('night', LIGHT < 0.55);
     requestAnimationFrame(frame);
   }
-  requestAnimationFrame(frame);
 
-  if ('serviceWorker' in navigator) {
-    addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
-  }
+  addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(frame);
+  if (mem.visits <= 3 && mem.seen.length === 0) hintTimer = setTimeout(() => note.classList.add('show'), 7000);
+
+  if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 })();
 </script>
 </body>

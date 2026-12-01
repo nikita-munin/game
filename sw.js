@@ -1,5 +1,5 @@
 // Сначала сеть (обновления видны с первого открытия), без сети — сохранённая копия
-const CACHE = 'game-v1';
+const CACHE = 'game-v2';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
