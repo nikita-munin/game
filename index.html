@@ -8,520 +8,563 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Игра">
-<meta name="theme-color" content="#9a9a9a">
+<meta name="theme-color" content="#0b0d10">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="icon-192.png">
 <style>
-  :root { --bg: #8c8c8c; --fg: rgba(30, 30, 30, .55); }
+  :root {
+    --bg: #0b0d10;
+    --chip: rgba(20, 22, 26, .55);
+    --chip-line: rgba(255, 255, 255, .10);
+    --fg: rgba(235, 238, 242, .88);
+    --muted: rgba(235, 238, 242, .5);
+  }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
     margin: 0; height: 100%; overflow: hidden; background: var(--bg);
     position: fixed; inset: 0; overscroll-behavior: none;
     user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
-  .note {
-    position: fixed; left: 0; right: 0; text-align: center; pointer-events: none;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-    font-size: 13px; letter-spacing: .16em; color: var(--fg);
-    opacity: 0; transition: opacity 3s ease;
-    bottom: calc(env(safe-area-inset-bottom) + 30px);
+  .ui { transition: opacity .6s ease; }
+  .ui.hidden { opacity: 0; pointer-events: none; }
+  #hint {
+    position: fixed; left: 16px; top: calc(env(safe-area-inset-top) + 18px);
+    font-size: 10px; letter-spacing: .22em; text-transform: uppercase; color: var(--muted);
+    pointer-events: none;
   }
-  .note.show { opacity: 1; }
-  .note.night { color: rgba(220, 220, 220, .5); }
+  #bar {
+    position: fixed; left: 12px; right: 12px; bottom: calc(env(safe-area-inset-bottom) + 14px);
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center;
+  }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 11px; border-radius: 15px;
+    background: var(--chip); border: 1px solid var(--chip-line);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    color: var(--fg); font-size: 11.5px; font-family: inherit;
+    cursor: pointer;
+  }
+  .chip span { color: var(--muted); }
+  .chip input[type=range] { width: 70px; accent-color: #cfd6dd; }
+  #snd {
+    position: fixed; right: 14px; top: calc(env(safe-area-inset-top) + 10px);
+    width: 38px; height: 38px; border-radius: 50%; padding: 0;
+    background: var(--chip); border: 1px solid var(--chip-line);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    display: grid; place-items: center; cursor: pointer;
+  }
+  #snd svg { width: 18px; height: 18px; stroke: var(--fg); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div class="note" id="note">там кто-то есть</div>
+
+<div class="ui" id="ui">
+  <div id="hint">тяните, чтобы смотреть</div>
+  <button id="snd" aria-label="Звук">
+    <svg viewBox="0 0 24 24" id="sndIcon"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l4 6M21 9l-4 6"/></svg>
+  </button>
+  <div id="bar">
+    <button class="chip" id="light"><span>Свет</span><b id="lightV">авто</b></button>
+    <button class="chip" id="water"><span>Вода</span><b id="waterV">северная</b></button>
+    <label class="chip"><span>Зерно</span><input type="range" id="grain" min="0" max="1" step="0.01"></label>
+    <label class="chip"><span>Обзор</span><input type="range" id="fov" min="0.45" max="1.25" step="0.01"></label>
+  </div>
+</div>
+
+<script id="vs" type="x-shader/x-vertex">
+attribute vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+uniform vec2 uRes;
+uniform float uTime;
+uniform vec3 uCamPos;
+uniform mat3 uCamRot;
+uniform float uFov;
+uniform vec3 uSunDir;
+uniform vec3 uSunCol;
+uniform vec3 uSkyTop;
+uniform vec3 uSkyHor;
+uniform vec3 uWater;
+uniform vec3 uScatter;
+uniform float uFog;
+uniform float uGrain;
+uniform float uExpo;
+
+const vec3 WN = vec3(-0.6, 0.0, 0.8);     // нормаль скалы (смотрит на зрителя), скала справа впереди
+const float WD = 70.0;                    // расстояние до скалы
+const float WEND = -62.0;                 // левый край скалы — дальше открытое море
+const float DEPTH = 3.4;                  // высота волн
+const float SWELL = 1.4;                  // амплитуда крупной зыби
+const mat2 ROT = mat2(1.6, 1.2, -1.2, 1.6);
+
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 p, int oct) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 6; i++) { if (i >= oct) break; s += a * noise(p); p = ROT * p; a *= 0.5; }
+  return s;
+}
+float ridged(vec2 p, int oct) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 6; i++) { if (i >= oct) break; float n = 1.0 - abs(noise(p) * 2.0 - 1.0); s += a * n * n; p = ROT * p; a *= 0.5; }
+  return s;
+}
+
+// ---------- океан: сумма острых бегущих волн ----------
+float waves(vec2 p, int iters) {
+  float w = 1.0, sumH = 0.0, sumW = 0.0, freq = 0.12, speed = 0.9, a = 0.0;
+  for (int i = 0; i < 36; i++) {
+    if (i >= iters) break;
+    vec2 d = vec2(sin(a), cos(a));
+    float x = dot(d, p) * freq + uTime * speed;
+    float wv = exp(sin(x) - 1.0);
+    float dx = wv * cos(x);
+    sumH += wv * w; sumW += w;
+    p -= d * dx * w * 0.42;
+    w *= 0.80; freq *= 1.19; speed *= 1.06; a += 1232.4;
+  }
+  return sumH / sumW;
+}
+float oceanH(vec2 p, int iters) {
+  float sw = SWELL * sin(dot(p, vec2(0.8, 0.6)) * 0.035 + uTime * 0.5);
+  return (waves(p, iters) - 1.0) * DEPTH + sw;
+}
+vec3 oceanN(vec2 p, float e, int it) {
+  float h = oceanH(p, it);
+  return normalize(vec3(h - oceanH(p + vec2(e, 0.0), it), e, h - oceanH(p + vec2(0.0, e), it)));
+}
+float traceOcean(vec3 ro, vec3 rd) {
+  if (rd.y > -0.0005) return -1.0;
+  float top = SWELL + 0.2, bot = -DEPTH - SWELL;
+  float t = ro.y > top ? (top - ro.y) / rd.y : 0.0;
+  float tmax = min((bot - ro.y) / rd.y, 700.0);
+  float tp = t;
+  for (int i = 0; i < 110; i++) {
+    vec3 p = ro + rd * t;
+    float d = p.y - oceanH(p.xz, 9);
+    if (d < 0.0) {
+      // уточняем точку пересечения
+      float a = tp, b = t;
+      for (int j = 0; j < 6; j++) {
+        float m = 0.5 * (a + b);
+        vec3 q = ro + rd * m;
+        if (q.y - oceanH(q.xz, 9) < 0.0) b = m; else a = m;
+      }
+      return 0.5 * (a + b);
+    }
+    tp = t;
+    t += max(d * 0.55 / (abs(rd.y) + 0.1), 0.05);
+    if (t > tmax) return tmax;
+  }
+  return t;
+}
+
+// ---------- скала ----------
+float cliff(vec3 p, int oct) {
+  vec3 tng = vec3(WN.z, 0.0, -WN.x);
+  float u = dot(p, tng);
+  vec2 q = vec2(u, p.y);
+  float d = dot(p, WN) + WD;
+  d -= ridged(q * 0.03, oct) * 22.0;
+  if (oct > 3) d -= fbm(q * vec2(0.16, 0.08), 3) * 3.0;
+  d += max(p.y, 0.0) * 0.12;
+  float top = 38.0 + clamp(u - WEND, 0.0, 220.0) * 0.8 + fbm(vec2(u * 0.02, 3.1), 3) * 40.0;
+  d = max(d, p.y - top);
+  d = max(d, -(u - WEND + fbm(vec2(p.y * 0.03, 7.0), 3) * 26.0) * 0.7);
+  return d;
+}
+// мелкая фактура мокрого камня — только для освещения
+float cliffBump(vec3 p) {
+  vec3 tng = vec3(WN.z, 0.0, -WN.x);
+  vec2 q = vec2(dot(p, tng), p.y);
+  return cliff(p, 5) - ridged(q * vec2(0.2, 0.12), 4) * 1.7 - noise(q * 0.9) * 0.2;
+}
+float traceCliff(vec3 ro, vec3 rd, float tmax) {
+  float k = dot(rd, WN);
+  if (k > -0.01) return -1.0;
+  float t = max(0.0, (dot(ro, WN) + WD - 30.0) / -k);
+  for (int i = 0; i < 70; i++) {
+    if (t > tmax) return -1.0;
+    float d = cliff(ro + rd * t, 3);
+    if (d < 0.02 * t * 0.02 + 0.05) return t;
+    t += d * 0.6;
+  }
+  return -1.0;
+}
+
+// ---------- небо и туман ----------
+vec3 sky(vec3 rd) {
+  float y = max(rd.y, 0.0);
+  vec3 c = mix(uSkyHor, uSkyTop, pow(y, 0.55));
+  float s = max(dot(rd, uSunDir), 0.0);
+  vec2 cu = rd.xz / (y + 0.12) * 0.9 + vec2(uTime * 0.012, uTime * 0.02);
+  float cl = fbm(cu, 5);
+  float thin = smoothstep(0.3, 0.75, cl);                       // разрывы в тучах
+  c *= mix(0.55, 1.15, thin);
+  c += uSunCol * (pow(s, 4.0) * 0.22 + pow(s, 14.0) * 0.5 * (0.5 + thin) + pow(s, 90.0) * 0.9 * thin);
+  return c;
+}
+vec3 fogCol(vec3 rd) {
+  float s = max(dot(rd, uSunDir), 0.0);
+  return uSkyHor * 0.95 + uSunCol * (pow(s, 4.0) * 0.18 + pow(s, 14.0) * 0.25);
+}
+
+// ---------- освещение ----------
+vec3 shadeOcean(vec3 p, vec3 rd, float t) {
+  int it = t < 25.0 ? 30 : (t < 90.0 ? 20 : 12);
+  vec3 n = oceanN(p.xz, 0.03 + t * 0.0025, it);
+  n = normalize(mix(n, vec3(0.0, 1.0, 0.0), smoothstep(120.0, 650.0, t) * 0.7));
+  float h01 = clamp((p.y + DEPTH + SWELL) / (DEPTH + 2.0 * SWELL), 0.0, 1.0);
+  float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, -rd), 0.0), 5.0);
+  vec3 r = reflect(rd, n); r.y = abs(r.y);
+  vec3 refl = sky(r);
+  // отражение тёмной скалы в воде (если отражённый луч упирается в стену)
+  float kr = dot(r, WN);
+  float wall = 0.0;
+  if (kr < -0.02) {
+    float s = (dot(p, WN) + WD - 10.0) / -kr;
+    vec3 hw = p + r * s;
+    float u = dot(hw, vec3(WN.z, 0.0, -WN.x));
+    float top = 38.0 + clamp(u - WEND, 0.0, 220.0) * 0.8;
+    wall = smoothstep(WEND - 10.0, WEND + 15.0, u) * smoothstep(top + 10.0, top - 10.0, hw.y);
+  }
+  refl = mix(refl, vec3(0.012, 0.014, 0.017), wall * 0.92);
+  float dif = max(dot(n, uSunDir), 0.0);
+  float back = pow(max(dot(rd, uSunDir), 0.0), 2.0);
+  vec3 body = uWater * (0.3 + 0.7 * dif) + uScatter * pow(h01, 2.5) * (0.35 + back);
+  vec3 col = mix(body, refl, clamp(fres, 0.0, 1.0));
+  col += uSunCol * pow(max(dot(r, uSunDir), 0.0), 240.0) * 2.4 * (1.0 - wall);
+  // пена на гребнях и у подножия скалы
+  float fn = fbm(p.xz * 0.32 + vec2(uTime * 0.15, -uTime * 0.1), 4);
+  float foam = smoothstep(0.78, 0.98, h01 + fn * 0.12) * (0.4 + 0.6 * fn);
+  float cd = cliff(p, 2);
+  foam += smoothstep(16.0, 0.0, cd) * (0.35 + 0.65 * fbm(p.xz * 0.5 - uTime * 0.25, 3));
+  vec3 foamCol = (uSkyHor * 0.9 + uSunCol * 0.25) * (0.55 + 0.45 * dif);
+  col = mix(col, foamCol, clamp(foam, 0.0, 1.0) * 0.75);
+  return col;
+}
+vec3 shadeCliff(vec3 p, vec3 rd, float t) {
+  float e = 0.08 + t * 0.0015;
+  float d0 = cliffBump(p);
+  vec3 n = normalize(vec3(cliffBump(p + vec3(e, 0.0, 0.0)) - d0, cliffBump(p + vec3(0.0, e, 0.0)) - d0, cliffBump(p + vec3(0.0, 0.0, e)) - d0));
+  vec3 tng = vec3(WN.z, 0.0, -WN.x);
+  float u = dot(p, tng);
+  float wet = 0.35 + 0.65 * smoothstep(0.2, 0.8, noise(vec2(u * 0.4, p.y * 0.02 - uTime * 0.05)));   // потёки воды
+  vec3 alb = vec3(0.018, 0.020, 0.023);
+  float dif = max(dot(n, uSunDir), 0.0);
+  vec3 amb = uSkyTop * 0.25 * (0.5 + 0.5 * n.y);
+  vec3 col = alb * (uSunCol * dif * 2.0 + amb);
+  vec3 r = reflect(rd, n);
+  float fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, -rd), 0.0), 5.0);
+  col += sky(r) * fres * 0.18 * wet;
+  float sp = max(dot(r, uSunDir), 0.0);
+  col += uSunCol * (pow(sp, 22.0) * 1.6 + pow(sp, 90.0) * 2.5) * wet;
+  // брызги у воды
+  float spray = smoothstep(9.0, 0.0, p.y) * fbm(vec2(u * 0.2, p.y * 0.3 - uTime * 1.2), 3);
+  col = mix(col, uSkyHor * 0.8, spray * 0.5);
+  return col;
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+  vec3 rd = normalize(uCamRot * vec3(uv * uFov, -1.0));
+  vec3 ro = uCamPos;
+
+  float tO = traceOcean(ro, rd);
+  float tC = traceCliff(ro, rd, tO < 0.0 ? 1400.0 : tO);
+  vec3 col; float t;
+  if (tC > 0.0) { t = tC; col = shadeCliff(ro + rd * t, rd, t); }
+  else if (tO > 0.0) { t = tO; col = shadeOcean(ro + rd * t, rd, t); }
+  else { t = 2400.0; col = sky(rd); }
+
+  float fogAmt = tC > 0.0 || tO > 0.0 ? 1.0 - exp(-t * uFog) : exp(-max(rd.y, 0.0) * 9.0) * 0.8;
+  col = mix(col, fogCol(rd), fogAmt);
+
+  // морось
+  for (int k = 0; k < 2; k++) {
+    float fk = float(k);
+    vec2 ru = gl_FragCoord.xy / uRes.y * vec2(70.0 + fk * 50.0, 3.0 + fk);
+    ru.x += ru.y * 0.25;
+    ru.y += uTime * (7.0 + fk * 4.0);
+    vec2 id = floor(ru), f = fract(ru);
+    float h = hash(id + fk * 17.0);
+    float streak = step(0.965, h) * smoothstep(0.12, 0.0, abs(f.x - 0.5)) * smoothstep(0.0, 0.4, f.y) * smoothstep(1.0, 0.6, f.y);
+    col += streak * (0.035 + fk * 0.02) * (uSkyHor + 0.15);
+  }
+
+  // кинограйд
+  col *= uExpo;
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  float l = dot(col, vec3(0.299, 0.587, 0.114));
+  col = mix(vec3(l), col, 0.85);
+  col = mix(col, smoothstep(0.0, 1.0, col), 0.45);           // контраст
+  col = mix(col, col * vec3(0.9, 0.98, 1.07), 1.0 - smoothstep(0.0, 0.5, l));
+  col = pow(clamp(col, 0.0, 1.0), vec3(0.94));
+  vec2 vu = gl_FragCoord.xy / uRes - 0.5;
+  col *= 1.0 - 0.55 * dot(vu, vu);
+  col += (hash(gl_FragCoord.xy + fract(uTime * 7.31) * 113.0) - 0.5) * uGrain * 0.16;
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
 <script>
 (() => {
   const cv = document.getElementById('c');
-  const ctx = cv.getContext('2d');
-  let W = 0, H = 0, DPR = 1;
-  function resize() {
-    DPR = Math.min(window.devicePixelRatio || 1, 2);
-    W = innerWidth; H = innerHeight;
-    cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
-    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    layout();
+  const gl = cv.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance', preserveDrawingBuffer: false });
+  if (!gl) { document.body.innerHTML = '<p style="color:#aaa;font:15px sans-serif;padding:40px">WebGL недоступен</p>'; return; }
+
+  function sh(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
   }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, document.getElementById('vs').textContent));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const aPos = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+  const U = {};
+  ['uRes', 'uTime', 'uCamPos', 'uCamRot', 'uFov', 'uSunDir', 'uSunCol', 'uSkyTop', 'uSkyHor', 'uWater', 'uScatter', 'uFog', 'uGrain', 'uExpo']
+    .forEach(n => U[n] = gl.getUniformLocation(prog, n));
 
-  // ---------- память ----------
-  const KEY = 'oasis.v1';
-  let mem = { seen: [], visits: 0 };
-  try { mem = Object.assign(mem, JSON.parse(localStorage.getItem(KEY)) || {}); } catch (e) {}
-  mem.visits++;
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(mem)); } catch (e) {} };
-  save();
+  // ---------- настройки ----------
+  const KEY = 'sea.v1';
+  let prefs = { light: 'auto', water: 'nordic', grain: 0.45, fov: 1.0 };
+  try { prefs = Object.assign(prefs, JSON.parse(localStorage.getItem(KEY)) || {}); } catch (e) {}
+  const savePrefs = () => { try { localStorage.setItem(KEY, JSON.stringify(prefs)); } catch (e) {} };
 
-  // ---------- вспомогательное ----------
-  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-  const lerp = (a, b, k) => a + (b - a) * k;
-  const ease = k => k * k * (3 - 2 * k);
-  const RED = [205, 34, 40];
-  const red = (a = 1, m = 1) => `rgba(${RED[0] * m | 0},${RED[1] * m | 0},${RED[2] * m | 0},${a})`;
-  let LIGHT = 1;                     // освещённость сцены 0..1
-  const gray = (v, a = 1) => { const x = clamp(v * LIGHT, 0, 255) | 0; return `rgba(${x},${x},${x},${a})`; };
-  let seed = 11;
-  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const norm = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+  const LIGHTS = {
+    storm: { name: 'шторм',   top: [0.10, 0.12, 0.14], hor: [0.30, 0.33, 0.35], sun: norm([-0.50, 0.42, -0.76]), col: [1.30, 1.24, 1.12], fog: 0.0028, expo: 1.0 },
+    dusk:  { name: 'сумерки', top: [0.07, 0.08, 0.11], hor: [0.42, 0.31, 0.26], sun: norm([-0.55, 0.10, -0.83]), col: [1.30, 0.66, 0.34], fog: 0.0026, expo: 1.15 },
+    night: { name: 'ночь',    top: [0.008, 0.011, 0.018], hor: [0.04, 0.05, 0.065], sun: norm([-0.45, 0.50, -0.74]), col: [0.55, 0.64, 0.80], fog: 0.0032, expo: 1.7 },
+  };
+  const WATERS = {
+    nordic:  { name: 'северная',   w: [0.030, 0.055, 0.070], s: [0.09, 0.16, 0.17] },
+    lead:    { name: 'свинцовая',  w: [0.045, 0.050, 0.055], s: [0.11, 0.12, 0.12] },
+    emerald: { name: 'изумрудная', w: [0.015, 0.065, 0.055], s: [0.05, 0.21, 0.16] },
+  };
+  const LIGHT_ORDER = ['auto', 'storm', 'dusk', 'night'];
+  const WATER_ORDER = ['nordic', 'lead', 'emerald'];
 
-  // ---------- солнце по реальному времени ----------
-  function sunState() {
-    const d = new Date();
-    const h = d.getHours() + d.getMinutes() / 60;
+  function autoLight() {
+    const d = new Date(), h = d.getHours() + d.getMinutes() / 60;
     const doy = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 864e5);
-    const dayLen = 12 + 5.3 * Math.cos(2 * Math.PI * (doy - 172) / 365);   // ~ средние широты
-    const noon = 12.5, rise = noon - dayLen / 2, set = noon + dayLen / 2;
-    const k = (h - rise) / (set - rise);                                   // 0..1 днём
-    const el = Math.sin(Math.PI * k);                                       // высота солнца
-    const day = clamp((el + 0.12) / 0.35, 0, 1);                            // плавные сумерки
-    return { k, el, day };
+    const len = 12 + 5.3 * Math.cos(2 * Math.PI * (doy - 172) / 365);
+    const rise = 12.5 - len / 2, set = 12.5 + len / 2;
+    if (h > rise + 0.7 && h < set - 0.7) return 'storm';
+    if ((h >= rise - 0.8 && h <= rise + 0.7) || (h >= set - 0.7 && h <= set + 0.8)) return 'dusk';
+    return 'night';
   }
-  let SUN = sunState();
-  setInterval(() => SUN = sunState(), 30000);
+  const curLight = () => prefs.light === 'auto' ? autoLight() : prefs.light;
 
-  // ---------- сцена ----------
-  let P, figHome, figAlt, palms, dunes, stars, grass;
-  function layout() {
-    const m = Math.min(W, H);
-    seed = 11;
-    P = { x: W * 0.5, y: H * 0.6, rx: Math.min(W * 0.22, m * 0.26), ry: 0 };
-    P.ry = P.rx * 0.2;
-    figHome = { x: P.x - P.rx * 1.02, y: P.y + P.ry * 0.25 };
-    figAlt = { x: P.x + P.rx * 1.05, y: P.y + P.ry * 0.45 };
-    if (!fig.x) { fig.x = figHome.x; fig.y = figHome.y; }
-    else { const src = fig.alt ? figAlt : figHome; fig.x = src.x; fig.y = src.y; }
-    fig.h = m * 0.075;
-    palms = [
-      { x: P.x - P.rx * 0.45, y: P.y - P.ry * 0.95, h: H * 0.115, lean: -0.16, ph: 0 },
-      { x: P.x - P.rx * 0.05, y: P.y - P.ry * 1.25, h: H * 0.085, lean: 0.08, ph: 1.7 },
-      { x: P.x + P.rx * 0.62, y: P.y - P.ry * 0.85, h: H * 0.1, lean: 0.22, ph: 3.1 },
-    ];
-    dunes = [
-      { base: 0.43, amp: 0.012, f: [2.1, 5.3, 11], ph: [0.3, 1.1, 2.0], top: 215, bot: 196, depth: 0.15 },
-      { base: 0.50, amp: 0.022, f: [1.6, 3.9, 9], ph: [2.2, 0.4, 1.3], top: 200, bot: 170, depth: 0.35 },
-      { base: 0.73, amp: 0.035, f: [1.2, 3.1, 7], ph: [1.4, 2.6, 0.2], top: 182, bot: 140, depth: 0.7 },
-      { base: 0.88, amp: 0.04, f: [0.9, 2.4, 6], ph: [0.8, 1.9, 2.9], top: 160, bot: 105, depth: 1.0 },
-    ];
-    stars = Array.from({ length: 140 }, () => ({ x: rnd(), y: rnd() * 0.42, r: 0.4 + rnd() * 1.1, ph: rnd() * 6 }));
-    grass = Array.from({ length: 26 }, () => {
-      const a = rnd() * Math.PI * 2, r = 1.02 + rnd() * 0.25;
-      return { x: P.x + Math.cos(a) * P.rx * r, y: P.y + Math.sin(a) * P.ry * r * 1.4, h: 4 + rnd() * 8, ph: rnd() * 6 };
-    });
+  // плавные переходы
+  const cur = {};
+  function target() {
+    const L = LIGHTS[curLight()], Wt = WATERS[prefs.water];
+    return { top: L.top, hor: L.hor, sun: L.sun, col: L.col, fog: [L.fog], expo: [L.expo], w: Wt.w, s: Wt.s };
   }
-  const fig = { x: 0, y: 0, h: 20, alt: false, alpha: 1 };
+  Object.assign(cur, JSON.parse(JSON.stringify(target())));
 
-  function duneY(d, x, off) {
-    const u = (x + off) / W;
-    return H * (d.base + d.amp * (0.6 * Math.sin(u * d.f[0] * Math.PI + d.ph[0]) + 0.3 * Math.sin(u * d.f[1] * Math.PI + d.ph[1]) + 0.1 * Math.sin(u * d.f[2] * Math.PI + d.ph[2])));
+  // ---------- интерфейс ----------
+  const $ = id => document.getElementById(id);
+  const ui = $('ui');
+  function renderUI() {
+    $('lightV').textContent = prefs.light === 'auto' ? 'авто · ' + LIGHTS[autoLight()].name : LIGHTS[prefs.light].name;
+    $('waterV').textContent = WATERS[prefs.water].name;
+    $('grain').value = prefs.grain; $('fov').value = prefs.fov;
   }
+  $('light').onclick = () => { prefs.light = LIGHT_ORDER[(LIGHT_ORDER.indexOf(prefs.light) + 1) % LIGHT_ORDER.length]; savePrefs(); renderUI(); };
+  $('water').onclick = () => { prefs.water = WATER_ORDER[(WATER_ORDER.indexOf(prefs.water) + 1) % WATER_ORDER.length]; savePrefs(); renderUI(); };
+  $('grain').oninput = e => { prefs.grain = +e.target.value; savePrefs(); };
+  $('fov').oninput = e => { prefs.fov = +e.target.value; savePrefs(); };
+  ['light', 'water', 'grain', 'fov', 'snd'].forEach(id => $(id).addEventListener('pointerdown', e => e.stopPropagation()));
+  renderUI();
+  setInterval(renderUI, 60000);
+  setTimeout(() => $('hint').style.opacity = 0, 7000);
 
-  // ---------- зерно плёнки ----------
-  const grain = document.createElement('canvas');
-  grain.width = grain.height = 192;
-  (() => {
-    const g = grain.getContext('2d'), im = g.createImageData(192, 192);
-    for (let i = 0; i < im.data.length; i += 4) {
-      const v = Math.random() * 255;
-      im.data[i] = im.data[i + 1] = im.data[i + 2] = v; im.data[i + 3] = 26;
-    }
-    g.putImageData(im, 0, 0);
-  })();
-  let grainPat = null;
+  // ---------- камера: взгляд пальцем, наклон телефона, качка на волнах ----------
+  let yaw = -0.2, pitch = 0.12, yawV = 0, pitchV = 0;
+  let drag = null;
+  cv.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    drag = { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), moved: 0 };
+    startMotion();
+  });
+  addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag.x = e.clientX; drag.y = e.clientY;
+    drag.moved = Math.max(drag.moved, Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy));
+    const k = 0.0042 * prefs.fov;
+    yawV = -dx * k; pitchV = dy * k;
+    yaw -= dx * k; pitch += dy * k;
+    pitch = Math.max(-0.35, Math.min(0.75, pitch));
+  });
+  const endDrag = () => {
+    if (drag && drag.moved < 6 && performance.now() - drag.t < 300) ui.classList.toggle('hidden');
+    drag = null;
+  };
+  addEventListener('pointerup', endDrag); addEventListener('pointercancel', endDrag);
 
-  // ---------- песчинки на ветру ----------
-  const sand = Array.from({ length: 70 }, () => ({ x: Math.random(), y: 0.42 + Math.random() * 0.58, v: 0.02 + Math.random() * 0.05, l: 2 + Math.random() * 6 }));
-
-  // ---------- наклон ----------
   let tilt = { x: 0, y: 0 }, tiltT = { x: 0, y: 0 }, neutral = null, motionAsked = false;
   function onOrient(e) {
     if (e.gamma == null || e.beta == null) return;
     if (!neutral) neutral = { b: e.beta, g: e.gamma };
-    neutral.b += (e.beta - neutral.b) * 0.01; neutral.g += (e.gamma - neutral.g) * 0.01;
-    tiltT.x = clamp((e.gamma - neutral.g) / 25, -1, 1);
-    tiltT.y = clamp((e.beta - neutral.b) / 25, -1, 1);
+    neutral.b += (e.beta - neutral.b) * 0.004; neutral.g += (e.gamma - neutral.g) * 0.004;
+    tiltT.x = Math.max(-1, Math.min(1, (e.gamma - neutral.g) / 35));
+    tiltT.y = Math.max(-1, Math.min(1, (e.beta - neutral.b) / 35));
   }
-  function askMotion() {
+  function startMotion() {
     if (motionAsked) return; motionAsked = true;
     const D = window.DeviceOrientationEvent;
     if (D && typeof D.requestPermission === 'function') D.requestPermission().then(s => { if (s === 'granted') addEventListener('deviceorientation', onOrient); }).catch(() => {});
     else if (D) addEventListener('deviceorientation', onOrient);
   }
 
-  // ---------- рисование ----------
-  function drawSky(t, dark) {
-    const L = LIGHT;
-    const top = lerp(28, 168, SUN.day), hor = lerp(52, 236, SUN.day);
-    const g = ctx.createLinearGradient(0, 0, 0, H * 0.45);
-    const c1 = clamp(top * (1 - dark), 0, 255) | 0, c2 = clamp(hor * (1 - dark * 0.9), 0, 255) | 0;
-    g.addColorStop(0, `rgb(${c1},${c1},${c1})`);
-    g.addColorStop(1, `rgb(${c2},${c2},${c2})`);
-    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H * 0.5);
+  // та же формула волн, что в шейдере — чтобы камера качалась вместе с водой
+  function waveH(px, pz, T, iters) {
+    let w = 1, sumH = 0, sumW = 0, freq = 0.12, speed = 0.9, a = 0;
+    for (let i = 0; i < iters; i++) {
+      const dx0 = Math.sin(a), dz0 = Math.cos(a);
+      const x = (dx0 * px + dz0 * pz) * freq + T * speed;
+      const wv = Math.exp(Math.sin(x) - 1), d = wv * Math.cos(x);
+      sumH += wv * w; sumW += w;
+      px -= dx0 * d * w * 0.42; pz -= dz0 * d * w * 0.42;
+      w *= 0.8; freq *= 1.19; speed *= 1.06; a += 1232.4;
+    }
+    const sw = 1.4 * Math.sin((px * 0.8 + pz * 0.6) * 0.035 + T * 0.5);
+    return (sumH / sumW - 1) * 3.4 + sw;
+  }
+  let camY = 2, roll = 0, bobPitch = 0;
 
-    // звёзды: ночью и во время «ночи»
-    const sa = clamp(1 - SUN.day * 1.4, 0, 1) * 0.9 + dark * 0.9;
-    if (sa > 0.02) {
-      stars.forEach(s => {
-        const a = sa * (0.5 + 0.5 * Math.sin(t * 1.3 + s.ph));
-        ctx.fillStyle = `rgba(235,235,235,${clamp(a, 0, 1)})`;
-        ctx.beginPath(); ctx.arc(s.x * W + tilt.x * 2, s.y * H, s.r, 0, 7); ctx.fill();
-      });
-    }
-    // солнце или луна
-    const px = tilt.x * 4;
-    if (SUN.el > -0.05) {
-      const sx = lerp(W * 0.1, W * 0.9, clamp(SUN.k, 0, 1)) + px;
-      const sy = H * (0.42 - 0.3 * Math.max(SUN.el, 0));
-      const r = Math.min(W, H) * 0.05;
-      const glow = ctx.createRadialGradient(sx, sy, r * 0.5, sx, sy, r * 5);
-      glow.addColorStop(0, `rgba(255,255,255,${0.35 * (1 - dark)})`); glow.addColorStop(1, 'rgba(255,255,255,0)');
-      ctx.fillStyle = glow; ctx.fillRect(0, 0, W, H * 0.5);
-      ctx.fillStyle = `rgba(250,250,250,${1 - dark * 0.8})`;
-      ctx.beginPath(); ctx.arc(sx, sy, r, 0, 7); ctx.fill();
-    } else {
-      const mx = W * 0.75 + px, my = H * 0.13, r = Math.min(W, H) * 0.035;
-      ctx.fillStyle = 'rgba(225,225,225,.92)';
-      ctx.beginPath(); ctx.arc(mx, my, r, 0, 7); ctx.fill();
-      ctx.fillStyle = `rgb(${c1 + 4},${c1 + 4},${c1 + 4})`;
-      ctx.beginPath(); ctx.arc(mx + r * 0.45, my - r * 0.2, r * 0.92, 0, 7); ctx.fill();
-    }
+  function camMatrix(yw, pt, rl) {
+    const cy = Math.cos(yw), sy = Math.sin(yw), cp = Math.cos(pt), sp = Math.sin(pt), cr = Math.cos(rl), sr = Math.sin(rl);
+    // R = Ry(-yaw) * Rx(pitch) * Rz(roll), колонки: right, up, back
+    const Ry = [[cy, 0, -sy], [0, 1, 0], [sy, 0, cy]];
+    const Rx = [[1, 0, 0], [0, cp, -sp], [0, sp, cp]];
+    const Rz = [[cr, -sr, 0], [sr, cr, 0], [0, 0, 1]];
+    const mul = (A, B) => A.map((r, i) => B[0].map((_, j) => r[0] * B[0][j] + r[1] * B[1][j] + r[2] * B[2][j]));
+    const M = mul(mul(Ry, Rx), Rz);
+    return new Float32Array([M[0][0], M[1][0], M[2][0], M[0][1], M[1][1], M[2][1], M[0][2], M[1][2], M[2][2]]);
   }
 
-  function drawDune(d) {
-    const off = tilt.x * 26 * d.depth;
-    ctx.beginPath(); ctx.moveTo(-10, H);
-    for (let x = -10; x <= W + 10; x += 6) ctx.lineTo(x, duneY(d, x, off));
-    ctx.lineTo(W + 10, H); ctx.closePath();
-    const yTop = H * (d.base - d.amp);
-    const g = ctx.createLinearGradient(0, yTop, 0, Math.min(H, yTop + H * 0.3));
-    g.addColorStop(0, gray(d.top)); g.addColorStop(1, gray(d.bot));
-    ctx.fillStyle = g; ctx.fill();
-    // светлый гребень
-    ctx.beginPath();
-    for (let x = -10; x <= W + 10; x += 6) { const y = duneY(d, x, off); x < -5 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
-    ctx.strokeStyle = gray(d.top + 30, 0.6); ctx.lineWidth = 1.2; ctx.stroke();
+  // ---------- звук шторма (синтез, без файлов) ----------
+  let audio = null, soundOn = false;
+  function initAudio() {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return null;
+    const ac = new AC();
+    const len = ac.sampleRate * 4;
+    const brown = ac.createBuffer(1, len, ac.sampleRate), white = ac.createBuffer(1, len, ac.sampleRate);
+    const b = brown.getChannelData(0), w = white.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) { const r = Math.random() * 2 - 1; last = (last + 0.02 * r) / 1.02; b[i] = last * 3.5; w[i] = r; }
+    const src1 = ac.createBufferSource(); src1.buffer = brown; src1.loop = true;
+    const src2 = ac.createBufferSource(); src2.buffer = white; src2.loop = true;
+    const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 500;
+    const bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1400; bp.Q.value = 0.6;
+    const g1 = ac.createGain(), g2 = ac.createGain(), master = ac.createGain();
+    g1.gain.value = 0.6; g2.gain.value = 0.03; master.gain.value = 0;
+    src1.connect(lp).connect(g1).connect(master); src2.connect(bp).connect(g2).connect(master);
+    master.connect(ac.destination);
+    src1.start(); src2.start();
+    return { ac, lp, bp, g1, g2, master };
   }
+  $('snd').onclick = () => {
+    if (!audio) audio = initAudio();
+    if (!audio) return;
+    soundOn = !soundOn;
+    audio.ac.resume();
+    audio.master.gain.setTargetAtTime(soundOn ? 0.9 : 0, audio.ac.currentTime, 0.4);
+    $('sndIcon').innerHTML = soundOn
+      ? '<path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>'
+      : '<path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l4 6M21 9l-4 6"/>';
+  };
 
-  function drawPalm(p, t, wind, scale = 1, ox = 0, oy = 0, alpha = 1) {
-    const h = p.h * scale, x = p.x * (scale === 1 ? 1 : 0) + ox, y = p.y * (scale === 1 ? 1 : 0) + oy;
-    const bx = scale === 1 ? p.x + tilt.x * 26 * 0.4 : x, by = scale === 1 ? p.y : y;
-    const sway = Math.sin(t * 1.1 + p.ph) * 0.03 * wind;
-    const tx = bx + (p.lean + sway) * h, ty = by - h;
-    const cx = bx + p.lean * h * 0.15, cy = by - h * 0.55;
-    ctx.strokeStyle = gray(52, alpha); ctx.lineCap = 'round';
-    const N = 12;
-    for (let i = 0; i < N; i++) {
-      const a = i / N, b = (i + 1) / N;
-      const qx = (s) => (1 - s) * (1 - s) * bx + 2 * (1 - s) * s * cx + s * s * tx;
-      const qy = (s) => (1 - s) * (1 - s) * by + 2 * (1 - s) * s * cy + s * s * ty;
-      ctx.lineWidth = lerp(h * 0.065, h * 0.035, a);
-      ctx.beginPath(); ctx.moveTo(qx(a), qy(a)); ctx.lineTo(qx(b), qy(b)); ctx.stroke();
-    }
-    ctx.fillStyle = gray(40, alpha);
-    const angs = [-2.9, -2.45, -2.0, -1.5, -1.05, -0.6, -0.2];
-    angs.forEach((a0, i) => {
-      const a = a0 + Math.sin(t * 1.6 + p.ph + i) * 0.05 * wind + sway * 2;
-      const L = h * (0.42 + (i % 2) * 0.08);
-      const ex = tx + Math.cos(a) * L, ey = ty + Math.sin(a) * L * 0.55 + L * 0.38;
-      const mx = tx + Math.cos(a) * L * 0.55, my = ty + Math.sin(a) * L * 0.55 - L * 0.12;
-      const w = h * 0.05;
-      const nx = -Math.sin(a) * w, ny = Math.cos(a) * w;
-      ctx.beginPath(); ctx.moveTo(tx, ty);
-      ctx.quadraticCurveTo(mx + nx, my + ny, ex, ey);
-      ctx.quadraticCurveTo(mx - nx, my - ny, tx, ty);
-      ctx.fill();
-    });
+  // ---------- размер и адаптивное качество ----------
+  let scale = 0.5;
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.max(64, Math.round(innerWidth * dpr * scale));
+    cv.height = Math.max(64, Math.round(innerHeight * dpr * scale));
+    gl.viewport(0, 0, cv.width, cv.height);
   }
-
-  function drawFigure(x, y, h, alpha, armUp = 0, t = 0, mul = 1) {
-    if (alpha <= 0.01) return;
-    const br = Math.sin(t * 1.6) * h * 0.008;
-    ctx.fillStyle = red(alpha, mul);
-    ctx.beginPath();
-    ctx.moveTo(x - h * 0.15, y - h * 0.7 + br);
-    ctx.quadraticCurveTo(x - h * 0.2, y - h * 0.3, x - h * 0.24, y);
-    ctx.lineTo(x + h * 0.24, y);
-    ctx.quadraticCurveTo(x + h * 0.2, y - h * 0.3, x + h * 0.15, y - h * 0.7 + br);
-    ctx.quadraticCurveTo(x, y - h * 0.78 + br, x - h * 0.15, y - h * 0.7 + br);
-    ctx.fill();
-    ctx.beginPath(); ctx.arc(x, y - h * 0.86 + br, h * 0.12, 0, 7); ctx.fill();
-    if (armUp > 0) {
-      ctx.strokeStyle = red(alpha, mul); ctx.lineWidth = h * 0.07; ctx.lineCap = 'round';
-      ctx.beginPath(); ctx.moveTo(x + h * 0.13, y - h * 0.62);
-      ctx.lineTo(x + h * (0.13 + 0.12 * armUp), y - h * (0.62 + 0.38 * armUp)); ctx.stroke();
-    }
-  }
-
-  function drawOasis(t, wind, poolRed, ripple, figAlpha, armUp, fireGlow) {
-    const ox = tilt.x * 26 * 0.4;
-    ctx.save(); ctx.translate(ox, 0);
-    // влажный песок вокруг
-    ctx.fillStyle = gray(150, 0.5);
-    ctx.beginPath(); ctx.ellipse(P.x, P.y + P.ry * 0.1, P.rx * 1.25, P.ry * 1.6, 0, 0, 7); ctx.fill();
-    ctx.restore();
-
-    palms.forEach(p => drawPalm(p, t, wind));
-
-    ctx.save(); ctx.translate(ox, 0);
-    // вода: отражает небо
-    ctx.save();
-    ctx.beginPath(); ctx.ellipse(P.x, P.y, P.rx, P.ry, 0, 0, 7); ctx.clip();
-    const sk = lerp(60, 215, SUN.day);
-    const g = ctx.createLinearGradient(0, P.y - P.ry, 0, P.y + P.ry);
-    g.addColorStop(0, gray(sk * 0.75 / Math.max(LIGHT, 0.01) * LIGHT)); g.addColorStop(1, gray(sk * 0.5 / Math.max(LIGHT, 0.01) * LIGHT));
-    ctx.fillStyle = g; ctx.fillRect(P.x - P.rx, P.y - P.ry, P.rx * 2, P.ry * 2);
-    if (poolRed > 0) { ctx.fillStyle = red(poolRed * 0.55, 0.85); ctx.fillRect(P.x - P.rx, P.y - P.ry, P.rx * 2, P.ry * 2); }
-    // отражения пальм
-    ctx.globalAlpha = 0.25;
-    palms.forEach(p => {
-      ctx.save(); ctx.translate(0, p.y * 2); ctx.scale(1, -1);
-      ctx.translate(-ox, 0);
-      drawPalm(p, t, wind, 1);
-      ctx.restore();
-    });
-    ctx.globalAlpha = 1;
-    // отражение красного
-    if (figAlpha > 0.01) {
-      ctx.save(); ctx.translate(fig.x, fig.y); ctx.scale(1, -0.9);
-      const wob = Math.sin(t * 3) * 0.6 + ripple * Math.sin(t * 14) * 3;
-      drawFigure(wob, 0, fig.h, 0.45 * figAlpha, armUp, t, 0.8);
-      ctx.restore();
-    }
-    // блики на воде
-    ctx.strokeStyle = gray(240, 0.35); ctx.lineWidth = 1;
-    for (let i = 0; i < 5; i++) {
-      const yy = P.y - P.ry * 0.6 + i * P.ry * 0.3, xx = P.x + Math.sin(t * 0.6 + i * 1.7) * P.rx * 0.3;
-      ctx.beginPath(); ctx.moveTo(xx - P.rx * 0.12, yy); ctx.lineTo(xx + P.rx * 0.12, yy); ctx.stroke();
-    }
-    ctx.restore();
-    // кромка воды
-    ctx.strokeStyle = gray(70, 0.5); ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.ellipse(P.x, P.y, P.rx, P.ry, 0, 0, 7); ctx.stroke();
-    // трава
-    ctx.strokeStyle = gray(60, 0.9); ctx.lineWidth = 1.2;
-    grass.forEach(q => {
-      const s = Math.sin(t * 1.8 + q.ph) * 1.5 * wind;
-      ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(q.x + s - 2, q.y - q.h);
-      ctx.moveTo(q.x, q.y); ctx.lineTo(q.x + s + 2, q.y - q.h * 0.8); ctx.stroke();
-    });
-    // огонь (свет от него)
-    if (fireGlow > 0) {
-      const fx = fig.x + fig.h * 0.55, fy = fig.y;
-      const r = fig.h * (2.6 + Math.sin(t * 9) * 0.25 + Math.sin(t * 23) * 0.1);
-      const gg = ctx.createRadialGradient(fx, fy - fig.h * 0.2, 1, fx, fy - fig.h * 0.2, r * 2.2);
-      gg.addColorStop(0, red(0.55 * fireGlow)); gg.addColorStop(1, red(0));
-      ctx.fillStyle = gg; ctx.fillRect(fx - r * 2.2, fy - r * 2.2, r * 4.4, r * 4.4);
-    }
-    // тень и фигура
-    ctx.fillStyle = gray(60, 0.3 * figAlpha);
-    ctx.beginPath(); ctx.ellipse(fig.x + fig.h * 0.25, fig.y + 1, fig.h * 0.35, fig.h * 0.06, 0, 0, 7); ctx.fill();
-    drawFigure(fig.x, fig.y, fig.h, figAlpha, armUp, t);
-    ctx.restore();
-  }
-
-  // ---------- события ----------
-  const EVENTS = ['ripple', 'storm', 'rain', 'mirage', 'night', 'bird'];
-  let ev = null;
-  const parts = [];
-  function pickEvent() {
-    let pool = EVENTS.filter(e => !mem.seen.includes(e));
-    if (!pool.length) { mem.seen = []; pool = EVENTS.filter(e => e !== mem.last); }
-    const e = pool[Math.floor(Math.random() * pool.length)];
-    mem.seen.push(e); mem.last = e; save();
-    return e;
-  }
-  const DUR = { ripple: 4.5, storm: 6, rain: 7, mirage: 7, night: 9, bird: 7.5 };
-  function startEvent(now) {
-    const type = pickEvent();
-    ev = { type, t0: now, dur: DUR[type], swapped: false };
-    parts.length = 0;
-    if (type === 'rain') for (let i = 0; i < 220; i++) parts.push({ x: Math.random() * W * 1.3 - W * 0.15, y: -10 - Math.random() * H * 0.6, v: 140 + Math.random() * 160, s: 2 + Math.random() * 3.5, ph: Math.random() * 6, land: H * (0.45 + Math.random() * 0.55) });
-    if (type === 'storm') for (let i = 0; i < 500; i++) parts.push({ x: -Math.random() * W, y: Math.random() * H, v: 500 + Math.random() * 700, l: 6 + Math.random() * 26 });
-  }
-
-  // ---------- касания ----------
-  let hintTimer = null;
-  const note = document.getElementById('note');
-  function hitFigure(x, y) {
-    const ox = tilt.x * 26 * 0.4;
-    const cx = fig.x + ox, cy = fig.y - fig.h * 0.5;
-    return Math.hypot(x - cx, y - cy) < Math.max(34, fig.h * 1.2);
-  }
-  const puffs = [];
-  cv.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    askMotion();
-    const now = performance.now() / 1000;
-    if (!ev && fig.alpha > 0.9 && hitFigure(e.clientX, e.clientY)) {
-      note.classList.remove('show'); clearTimeout(hintTimer);
-      startEvent(now);
-    } else {
-      for (let i = 0; i < 14; i++) puffs.push({ x: e.clientX, y: e.clientY, vx: (Math.random() - 0.3) * 60, vy: -Math.random() * 40, life: 1 });
-    }
-  });
-
-  // ---------- кадр ----------
-  let T0 = performance.now() / 1000, running = true;
-  document.addEventListener('visibilitychange', () => { running = !document.hidden; if (running) { SUN = sunState(); requestAnimationFrame(frame); } });
-  let lastNow = T0;
-
-  function frame() {
-    if (!running) return;
-    const now = performance.now() / 1000, dt = Math.min(now - lastNow, 0.05); lastNow = now;
-    const t = now - T0;
-    tilt.x += (tiltT.x - tilt.x) * 0.06; tilt.y += (tiltT.y - tilt.y) * 0.06;
-
-    // параметры события
-    let dark = 0, wind = 1, poolRed = 0, ripple = 0, armUp = 0, fireGlow = 0, storm = 0, mirage = 0;
-    fig.alpha = 1;
-    let k = 0, e = ev;
-    if (e) {
-      k = (now - e.t0) / e.dur;
-      if (k >= 1) { ev = null; e = null; }
-    }
-    if (e) {
-      const bell = Math.sin(Math.PI * clamp(k, 0, 1));
-      if (e.type === 'ripple') { ripple = bell; poolRed = bell * 0.6; armUp = 0; }
-      if (e.type === 'storm') {
-        storm = clamp(Math.sin(Math.PI * k) * 1.4, 0, 1); wind = 1 + storm * 6;
-        if (k > 0.5 && !e.swapped) { e.swapped = true; fig.alt = !fig.alt; const s = fig.alt ? figAlt : figHome; fig.x = s.x; fig.y = s.y; }
-      }
-      if (e.type === 'rain') { armUp = clamp(k * 5, 0, 1) * clamp((1 - k) * 5, 0, 1); dark = 0.25 * bell; poolRed = clamp((k - 0.2) * 2, 0, 1) * clamp((1 - k) * 3, 0, 1); }
-      if (e.type === 'mirage') mirage = bell;
-      if (e.type === 'night') { dark = clamp(Math.sin(Math.PI * k) * 1.5, 0, 0.88); fireGlow = clamp((k - 0.15) * 4, 0, 1) * clamp((0.92 - k) * 6, 0, 1); }
-      if (e.type === 'bird') fig.alpha = clamp(1 - k * 8, 0, 1) + clamp((k - 0.86) * 8, 0, 1);
-    }
-    LIGHT = lerp(0.3, 1, SUN.day) * (1 - dark);
-
-    // небо и дюны
-    drawSky(t, dark);
-    drawDune(dunes[0]);
-    // мираж на горизонте
-    if (mirage > 0.01) {
-      for (let i = 0; i < 6; i++) {
-        const mx = W * (0.08 + i * 0.17) + Math.sin(t * 2 + i) * 3, my = H * 0.435;
-        const a = mirage * (0.35 + 0.25 * Math.sin(t * 5 + i * 2));
-        ctx.save(); ctx.globalAlpha = clamp(a, 0, 1);
-        ctx.translate(mx, my); ctx.scale(0.22, 0.22 * (1 + Math.sin(t * 7 + i) * 0.08));
-        ctx.fillStyle = gray(120); ctx.beginPath(); ctx.ellipse(0, 0, P.rx, P.ry, 0, 0, 7); ctx.fill();
-        palms.forEach(p => drawPalm({ ...p, x: p.x - P.x, y: p.y - P.y }, t, 1, 1, 0, 0));
-        drawFigure(-P.rx * 1.02, P.ry * 0.25, fig.h, 1, 0, t);
-        ctx.restore();
-        ctx.save(); ctx.globalAlpha = clamp(a * 0.4, 0, 1);       // перевёрнутое отражение миража
-        ctx.translate(mx, my + 6); ctx.scale(0.22, -0.16);
-        palms.forEach(p => drawPalm({ ...p, x: p.x - P.x, y: p.y - P.y }, t, 1, 1, 0, 0));
-        ctx.restore();
-      }
-    }
-    drawDune(dunes[1]);
-    drawOasis(t, wind, poolRed, ripple, fig.alpha, armUp, fireGlow);
-
-    // круги от красного
-    if (ripple > 0) {
-      const kk = clamp(k, 0, 1);
-      for (let i = 0; i < 5; i++) {
-        const s = kk * 1.4 - i * 0.12; if (s <= 0) continue;
-        const R = s * Math.max(W, H) * 0.9;
-        ctx.strokeStyle = red(clamp(0.7 * (1 - s), 0, 1)); ctx.lineWidth = 1.6;
-        ctx.beginPath(); ctx.ellipse(fig.x + tilt.x * 10, fig.y, R, R * 0.22, 0, 0, 7); ctx.stroke();
-      }
-    }
-    drawDune(dunes[2]);
-    drawDune(dunes[3]);
-
-    // песок по ветру
-    ctx.strokeStyle = gray(235, 0.35); ctx.lineWidth = 1;
-    sand.forEach(s => {
-      s.x += s.v * dt * wind; if (s.x > 1.05) { s.x = -0.05; s.y = 0.42 + Math.random() * 0.58; }
-      ctx.beginPath(); ctx.moveTo(s.x * W, s.y * H); ctx.lineTo(s.x * W - s.l * wind, s.y * H + Math.sin(t + s.y * 40)); ctx.stroke();
-    });
-
-    // огонь: искры
-    if (fireGlow > 0) {
-      const fx = fig.x + fig.h * 0.55 + tilt.x * 10, fy = fig.y;
-      for (let i = 0; i < 3; i++) {
-        const fl = fig.h * (0.35 + 0.15 * Math.sin(t * 13 + i * 2));
-        ctx.fillStyle = red(fireGlow * (0.9 - i * 0.2), 1 + i * 0.12);
-        ctx.beginPath(); ctx.moveTo(fx - fig.h * 0.12 + i * 3, fy);
-        ctx.quadraticCurveTo(fx + Math.sin(t * 11 + i) * 3, fy - fl * 1.4, fx + fig.h * 0.12 - i * 2, fy);
-        ctx.fill();
-      }
-      if (Math.random() < 0.5 * fireGlow) parts.push({ spark: true, x: fx, y: fy - 4, vx: (Math.random() - 0.5) * 12, vy: -30 - Math.random() * 40, life: 1 });
-    }
-
-    // красный дождь
-    if (e && e.type === 'rain') {
-      parts.forEach(p => {
-        if (p.spark) return;
-        if (p.y < p.land) { p.y += p.v * dt; p.x += (20 + Math.sin(t * 2 + p.ph) * 25) * dt; }
-        const fade = clamp((1 - k) * 4, 0, 1);
-        ctx.fillStyle = red(0.85 * fade);
-        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(t * 2 + p.ph);
-        ctx.beginPath(); ctx.ellipse(0, 0, p.s, p.s * 0.45, 0, 0, 7); ctx.fill(); ctx.restore();
-      });
-    }
-    // искры
-    for (let i = parts.length - 1; i >= 0; i--) {
-      const p = parts[i]; if (!p.spark) continue;
-      p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt * 0.8;
-      if (p.life <= 0) { parts.splice(i, 1); continue; }
-      ctx.fillStyle = red(p.life); ctx.fillRect(p.x, p.y, 1.6, 1.6);
-    }
-
-    // буря
-    if (storm > 0.01) {
-      ctx.fillStyle = gray(200, 0.9 * storm); ctx.fillRect(0, 0, W, H);
-      ctx.strokeStyle = gray(120, 0.5 * storm); ctx.lineWidth = 1;
-      parts.forEach(p => {
-        if (p.spark) return;
-        p.x += p.v * dt; if (p.x > W + 40) p.x = -40;
-        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.l, p.y + 2); ctx.stroke();
-      });
-    }
-
-    // птица
-    if (e && e.type === 'bird') {
-      const kk = clamp((k - 0.08) / 0.8, 0, 1);
-      const sx = fig.x + tilt.x * 10, sy = fig.y - fig.h * 0.5;
-      const ang = kk * Math.PI * 2;
-      const bx = sx + Math.sin(ang) * W * 0.32 + Math.sin(ang * 2) * W * 0.08;
-      const by = sy - Math.sin(ang * 0.5) * H * 0.42;
-      const flap = Math.sin(t * 14) * 0.6;
-      const s = fig.h * (0.7 + Math.sin(ang * 0.5) * 0.5);
-      if (k > 0.06 && k < 0.9) {
-        ctx.strokeStyle = red(1); ctx.lineWidth = Math.max(1.5, s * 0.12); ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(bx - s, by - s * flap); ctx.quadraticCurveTo(bx - s * 0.4, by - s * 0.2, bx, by);
-        ctx.quadraticCurveTo(bx + s * 0.4, by - s * 0.2, bx + s, by - s * flap);
-        ctx.stroke();
-      }
-    }
-
-    // облачка песка от касаний
-    for (let i = puffs.length - 1; i >= 0; i--) {
-      const p = puffs[i]; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 50 * dt; p.life -= dt * 1.2;
-      if (p.life <= 0) { puffs.splice(i, 1); continue; }
-      ctx.fillStyle = gray(230, p.life * 0.6); ctx.fillRect(p.x, p.y, 2, 2);
-    }
-
-    // зерно и виньетка
-    if (!grainPat) grainPat = ctx.createPattern(grain, 'repeat');
-    ctx.save(); ctx.translate(Math.random() * 192, Math.random() * 192);
-    ctx.fillStyle = grainPat; ctx.fillRect(-192, -192, W + 384, H + 384); ctx.restore();
-    const vg = ctx.createRadialGradient(W / 2, H * 0.55, Math.min(W, H) * 0.3, W / 2, H * 0.55, Math.max(W, H) * 0.8);
-    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.35)');
-    ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
-
-    note.classList.toggle('night', LIGHT < 0.55);
-    requestAnimationFrame(frame);
-  }
-
   addEventListener('resize', resize);
   resize();
+  let ftAvg = 16, ftCount = 0;
+
+  // ---------- кадр ----------
+  const T0 = performance.now();
+  let last = T0, running = true;
+  document.addEventListener('visibilitychange', () => { running = !document.hidden; if (running) { last = performance.now(); requestAnimationFrame(frame); } });
+  const lerp3 = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k);
+
+  function frame(now) {
+    if (!running) return;
+    const dt = Math.min((now - last) / 1000, 0.1);
+    ftAvg = ftAvg * 0.95 + (now - last) * 0.05; last = now;
+    if (++ftCount % 45 === 0) {
+      const old = scale;
+      if (ftAvg > 26 && scale > 0.3) scale = Math.max(0.3, scale * 0.88);
+      else if (ftAvg < 17 && scale < 0.85) scale = Math.min(0.85, scale * 1.08);
+      if (old !== scale) resize();
+    }
+    const T = (now - T0) / 1000;
+
+    // инерция взгляда
+    if (!drag) { yaw += yawV; pitch += pitchV; yawV *= 0.9; pitchV *= 0.9; pitch = Math.max(-0.35, Math.min(0.75, pitch)); }
+    tilt.x += (tiltT.x - tilt.x) * 0.05; tilt.y += (tiltT.y - tilt.y) * 0.05;
+
+    // качка
+    const h0 = waveH(0, 0, T, 9), hL = waveH(-1.6, 0, T, 9), hR = waveH(1.6, 0, T, 9), hF = waveH(0, -1.6, T, 9), hB = waveH(0, 1.6, T, 9);
+    camY += (Math.max(h0, (hL + hR + hF + hB) / 4) + 2.2 - camY) * Math.min(1, dt * 3.5);
+    roll += ((hR - hL) * 0.1 - roll) * Math.min(1, dt * 2.5);
+    bobPitch += ((hF - hB) * 0.07 - bobPitch) * Math.min(1, dt * 2.5);
+
+    // переходы света и воды
+    const tg = target(), k = Math.min(1, dt * 1.2);
+    for (const key in tg) cur[key] = lerp3(cur[key], tg[key], k);
+
+    gl.uniform2f(U.uRes, cv.width, cv.height);
+    gl.uniform1f(U.uTime, T);
+    gl.uniform3f(U.uCamPos, 0, camY, 0);
+    gl.uniformMatrix3fv(U.uCamRot, false, camMatrix(yaw + tilt.x * 0.35, pitch + bobPitch - tilt.y * 0.25, roll));
+    gl.uniform1f(U.uFov, prefs.fov);
+    gl.uniform3fv(U.uSunDir, norm(cur.sun));
+    gl.uniform3fv(U.uSunCol, cur.col);
+    gl.uniform3fv(U.uSkyTop, cur.top);
+    gl.uniform3fv(U.uSkyHor, cur.hor);
+    gl.uniform3fv(U.uWater, cur.w);
+    gl.uniform3fv(U.uScatter, cur.s);
+    gl.uniform1f(U.uFog, cur.fog[0]);
+    gl.uniform1f(U.uExpo, cur.expo[0]);
+    gl.uniform1f(U.uGrain, prefs.grain);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    if (audio && soundOn) {
+      const swell = Math.max(0, Math.min(1, (h0 + 2) / 3.5));
+      audio.lp.frequency.setTargetAtTime(260 + swell * 700, audio.ac.currentTime, 0.3);
+      audio.g1.gain.setTargetAtTime(0.35 + swell * 0.5, audio.ac.currentTime, 0.3);
+    }
+    requestAnimationFrame(frame);
+  }
   requestAnimationFrame(frame);
-  if (mem.visits <= 3 && mem.seen.length === 0) hintTimer = setTimeout(() => note.classList.add('show'), 7000);
 
   if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 })();
